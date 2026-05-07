@@ -1312,10 +1312,11 @@ static void update_ckpt_flags(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	else
 		__clear_ckpt_flags(ckpt, CP_TRIMMED_FLAG);
 
-	if (cpc->reason & CP_UMOUNT)
-		__set_ckpt_flags(ckpt, CP_UMOUNT_FLAG);
-	else
-		__clear_ckpt_flags(ckpt, CP_UMOUNT_FLAG);
+	/*
+	 * Force the next mount to enter recovery even after a clean unmount.
+	 * The failure branches keep CP_UMOUNT_FLAG cleared on every checkpoint.
+	 */
+	__clear_ckpt_flags(ckpt, CP_UMOUNT_FLAG);
 
 	if (cpc->reason & CP_FASTBOOT)
 		__set_ckpt_flags(ckpt, CP_FASTBOOT_FLAG);
