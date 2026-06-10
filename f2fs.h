@@ -1080,6 +1080,7 @@ struct f2fs_io_info {
 	bool in_list;		/* indicate fio is in io_list */
 	bool is_por;		/* indicate IO is from recovery or not */
 	bool retry;		/* need to reallocate block address */
+	bool gogeta_skip_old_blkaddr_release;	/* GogetaFS owns old block release */
 	enum iostat_type io_type;	/* io type */
 	struct writeback_control *io_wbc; /* writeback control */
 	struct bio **bio;		/* bio for ipu */
@@ -3147,6 +3148,7 @@ int f2fs_issue_flush(struct f2fs_sb_info *sbi, nid_t ino);
 int f2fs_create_flush_cmd_control(struct f2fs_sb_info *sbi);
 int f2fs_flush_device_cache(struct f2fs_sb_info *sbi);
 void f2fs_destroy_flush_cmd_control(struct f2fs_sb_info *sbi, bool free);
+void f2fs_invalidate_blocks_raw(struct f2fs_sb_info *sbi, block_t addr);
 void f2fs_invalidate_blocks(struct f2fs_sb_info *sbi, block_t addr);
 bool f2fs_is_checkpointed_data(struct f2fs_sb_info *sbi, block_t blkaddr);
 void f2fs_drop_discard_cmd(struct f2fs_sb_info *sbi);
@@ -3297,6 +3299,9 @@ void f2fs_clear_page_cache_dirty_tag(struct page *page);
 int gogeta_meta_init(struct gogeta_meta *meta, struct super_block *sb);
 void gogeta_meta_free(struct gogeta_meta *meta);
 
+bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr);
+int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr);
+int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr);
 int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 

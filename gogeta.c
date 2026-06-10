@@ -123,6 +123,21 @@ const struct rhashtable_params gogeta_rht_params = {
     .obj_cmpfn = gogeta_rht_key_entry_cmp,
 };
 
+static void gogeta_defer_rht_entry_free(struct gogeta_meta *meta,
+                                        struct gogeta_rht_entry *entry)
+{
+    (void)meta;
+    (void)entry;
+
+    /*
+     * The main branch keeps rht_entry pointers in per-CPU hint state without
+     * a holder count.  Removing the entry from rhashtable makes future lookups
+     * miss it, and refcount==0 makes stale hints reject it; freeing it here
+     * would risk a use-after-free.  A later pass should port PM's holder
+     * accounting and turn this into real deferred freeing.
+     */
+}
+
 // nelem_hint: If 0 then use default
 // entry_allocator is left for the caller to initialize
 int gogeta_meta_alloc(struct gogeta_meta *meta,
@@ -208,16 +223,101 @@ void gogeta_init_entry(struct gogeta_rht_entry *pentry, struct gogeta_fp fp, uns
 
 extern void do_write_page(struct f2fs_summary *sum, struct f2fs_io_info *fio);
 
+bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    bool owned;
+
+    xa_lock(&meta->revmap);
+    owned = __xa_load(&meta->revmap, blkaddr) != NULL;
+    xa_unlock(&meta->revmap);
+
+    return owned;
+}
+
+int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_revmap_entry *rev_entry;
+    struct gogeta_rht_entry *rht_entry;
+    struct gogeta_fp fp;
+    int64_t refcount;
+    int ret;
+
+    if (blkaddr == NULL_ADDR || blkaddr == NEW_ADDR)
+        return 0;
+    if (GET_SEGNO(sbi, blkaddr) == NULL_SEGNO)
+        return 0;
+
+    xa_lock(&meta->revmap);
+    rev_entry = __xa_load(&meta->revmap, blkaddr);
+    if (rev_entry)
+        fp = rev_entry->fp;
+    xa_unlock(&meta->revmap);
+
+    if (!rev_entry) {
+        f2fs_invalidate_blocks_raw(sbi, blkaddr);
+        return 0;
+    }
+
+    rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
+    if (!rht_entry) {
+        f2fs_warn(sbi, "GogetaFS: missing fp entry for block %u", blkaddr);
+        return -EFSCORRUPTED;
+    }
+
+    refcount = atomic64_add_return(-1, &rht_entry->refcount);
+
+    BUG_ON(refcount < 0);
+    if (refcount != 0)
+        return 0;
+
+    ret = rhashtable_remove_fast(&meta->rht, &rht_entry->node,
+                                 gogeta_rht_params);
+    if (ret < 0)
+        return ret;
+
+    xa_lock(&meta->revmap);
+    rev_entry = __xa_erase(&meta->revmap, blkaddr);
+    xa_unlock(&meta->revmap);
+    if (rev_entry)
+        gogeta_revmap_entry_free(meta, rev_entry);
+
+    gogeta_defer_rht_entry_free(meta, rht_entry);
+    f2fs_invalidate_blocks_raw(sbi, blkaddr);
+    return 0;
+}
+
+int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr)
+{
+    struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+
+    if (old_blkaddr == NULL_ADDR || old_blkaddr == NEW_ADDR)
+        return 0;
+    if (GET_SEGNO(sbi, old_blkaddr) == NULL_SEGNO)
+        return 0;
+
+    if (!S_ISREG(inode->i_mode)) {
+        f2fs_invalidate_blocks_raw(sbi, old_blkaddr);
+        return 0;
+    }
+
+    return gogeta_put_block(sbi, old_blkaddr);
+}
+
 static void __gogeta_alloc_and_write(struct dnode_of_data *dn, struct f2fs_io_info *fio)
 {
     struct f2fs_summary sum;
     struct page *page = fio->page;
+    bool skip_old_release = fio->gogeta_skip_old_blkaddr_release;
 
     set_page_writeback(page);
     ClearPageError(page);
 
     set_summary(&sum, dn->nid, dn->ofs_in_node, fio->version);
+    fio->gogeta_skip_old_blkaddr_release = true;
     do_write_page(&sum, fio);
+    fio->gogeta_skip_old_blkaddr_release = skip_old_release;
 
     // do not drop page too early
     sb_breadahead(fio->sbi->sb, fio->new_blkaddr);
@@ -229,10 +329,12 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     struct super_block *sb = meta->sb;
     struct gogeta_rht_entry *rht_entry;
     struct gogeta_revmap_entry *rev_entry;
+    void *old_rev_entry;
     int cpu, idx;
     int64_t refcount;
     unsigned long blocknr;
     int ret;
+    bool block_allocated = false;
 
     rht_entry = rht_entry_alloc(meta);
     if (rht_entry == NULL) {
@@ -249,6 +351,7 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     __gogeta_alloc_and_write(dn, fio);
 
     blocknr = fio->new_blkaddr;
+    block_allocated = true;
 
     gogeta_init_entry(rht_entry, fp, blocknr);
 
@@ -256,7 +359,16 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     rev_entry->fp = fp;
 
     // insert revmap unless the entry is inserted into rhashtable
-    xa_store(&meta->revmap, blocknr, rev_entry, GFP_ATOMIC);
+    old_rev_entry = xa_store(&meta->revmap, blocknr, rev_entry, GFP_ATOMIC);
+    if (xa_is_err(old_rev_entry)) {
+        ret = xa_err(old_rev_entry);
+        goto fail2;
+    }
+    if (old_rev_entry) {
+        ret = -EEXIST;
+        xa_store(&meta->revmap, blocknr, old_rev_entry, GFP_ATOMIC);
+        goto fail2;
+    }
 
     ret = rhashtable_lookup_insert_key(&meta->rht, &fp, &rht_entry->node,
                                        gogeta_rht_params);
@@ -274,6 +386,8 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     return 0;
 
 fail2:
+    if (block_allocated && GET_SEGNO(fio->sbi, blocknr) != NULL_SEGNO)
+        f2fs_invalidate_blocks_raw(fio->sbi, blocknr);
     gogeta_revmap_entry_free(meta, rev_entry);
 fail1:
     gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
@@ -316,7 +430,7 @@ retry:
         ret = __gogeta_handle_new_block(dn, fio, fp);
         if (ret == -EEXIST)
             goto retry;
-        return 0;
+        return ret;
     }
 
     blocknr = rht_entry->blocknr;
@@ -347,7 +461,10 @@ retry:
 
     // refcount
     if (fio->duplicated) {
-        atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0);
+        if (atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0) == 0) {
+            rcu_read_unlock();
+            goto retry;
+        }
         fio->last_accessed = rht_entry;
     } else {
         __gogeta_alloc_and_write(dn, fio);
@@ -625,6 +742,7 @@ static int handle_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, atomi
 int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio)
 {
     int cpu;
+    int ret;
 
     cpu = get_cpu();
     fio->last_accessed = per_cpu(last_accessed_fpentry_per_cpu, cpu);
@@ -635,10 +753,13 @@ int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio
     fio->prefetched_blocknr[0] = fio->prefetched_blocknr[1] = 0;
 
     if (fio->last_accessed) {
-        handle_hint(dn, fio, &fio->last_accessed->next_hint);
+        ret = handle_hint(dn, fio, &fio->last_accessed->next_hint);
     } else {
-        gogeta_dedup_one_page(dn, fio);
+        ret = gogeta_dedup_one_page(dn, fio);
     }
+
+    if (ret < 0)
+        return ret;
 
     cpu = get_cpu();
     per_cpu(last_accessed_fpentry_per_cpu, cpu) = fio->last_accessed;

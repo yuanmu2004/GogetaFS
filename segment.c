@@ -2221,7 +2221,7 @@ static void update_sit_entry(struct f2fs_sb_info *sbi, block_t blkaddr, int del)
 		get_sec_entry(sbi, segno)->valid_blocks += del;
 }
 
-void f2fs_invalidate_blocks(struct f2fs_sb_info *sbi, block_t addr)
+void f2fs_invalidate_blocks_raw(struct f2fs_sb_info *sbi, block_t addr)
 {
 	unsigned int segno = GET_SEGNO(sbi, addr);
 	struct sit_info *sit_i = SIT_I(sbi);
@@ -2241,6 +2241,11 @@ void f2fs_invalidate_blocks(struct f2fs_sb_info *sbi, block_t addr)
 	locate_dirty_segment(sbi, segno);
 
 	up_write(&sit_i->sentry_lock);
+}
+
+void f2fs_invalidate_blocks(struct f2fs_sb_info *sbi, block_t addr)
+{
+	f2fs_invalidate_blocks_raw(sbi, addr);
 }
 
 bool f2fs_is_checkpointed_data(struct f2fs_sb_info *sbi, block_t blkaddr)
@@ -3113,7 +3118,8 @@ void f2fs_allocate_data_block(struct f2fs_sb_info *sbi, struct page *page,
 	 * since SSR needs latest valid block information.
 	 */
 	update_sit_entry(sbi, *new_blkaddr, 1);
-	if (GET_SEGNO(sbi, old_blkaddr) != NULL_SEGNO)
+	if (GET_SEGNO(sbi, old_blkaddr) != NULL_SEGNO &&
+			(!fio || !fio->gogeta_skip_old_blkaddr_release))
 		update_sit_entry(sbi, old_blkaddr, -1);
 
 	if (!__has_curseg_space(sbi, type))
@@ -3246,12 +3252,15 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 	struct f2fs_summary sum;
 	struct inode *inode = dn->inode;
 	struct page *page = fio->page;
+	block_t old_blkaddr = fio->old_blkaddr;
+	bool gogeta_data = S_ISREG(inode->i_mode);
+	int err = 0;
 
 	f2fs_bug_on(sbi, dn->data_blkaddr == NULL_ADDR);
 	
-	if (S_ISREG(inode->i_mode)) {
+	if (gogeta_data) {
 		// only deduplication for regular file
-		gogeta_dedup_one_page_acc(dn, fio);
+		err = gogeta_dedup_one_page_acc(dn, fio);
 	} else {
 		set_page_writeback(page);
 		ClearPageError(page);
@@ -3259,7 +3268,13 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 		set_summary(&sum, dn->nid, dn->ofs_in_node, fio->version);
 		do_write_page(&sum, fio);
 	}
+
+	if (err)
+		return;
+
 	f2fs_update_data_blkaddr(dn, fio->new_blkaddr);
+	if (gogeta_data)
+		gogeta_release_old_block(inode, old_blkaddr);
 
 	f2fs_update_iostat(sbi, fio->io_type, F2FS_BLKSIZE);
 }
