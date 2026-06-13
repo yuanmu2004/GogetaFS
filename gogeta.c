@@ -221,16 +221,12 @@ void gogeta_init_entry(struct gogeta_rht_entry *pentry, struct gogeta_fp fp, uns
                  cpu_to_le64(HINT_TRUST_DEGREE_THRESHOLD));
 }
 
-extern void do_write_page(struct f2fs_summary *sum, struct f2fs_io_info *fio);
-
 bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
     bool owned;
 
-    xa_lock(&meta->revmap);
-    owned = __xa_load(&meta->revmap, blkaddr) != NULL;
-    xa_unlock(&meta->revmap);
+    owned = xa_load(&meta->revmap, blkaddr) != NULL;
 
     return owned;
 }
@@ -250,7 +246,7 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
         return 0;
 
     xa_lock(&meta->revmap);
-    rev_entry = __xa_load(&meta->revmap, blkaddr);
+    rev_entry = xa_load(&meta->revmap, blkaddr);
     if (rev_entry)
         fp = rev_entry->fp;
     xa_unlock(&meta->revmap);
@@ -303,6 +299,106 @@ int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr)
     }
 
     return gogeta_put_block(sbi, old_blkaddr);
+}
+
+int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
+                           struct gogeta_fp *fp)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_revmap_entry *rev_entry;
+    struct gogeta_rht_entry *rht_entry;
+    struct gogeta_fp found_fp;
+    block_t rht_blkaddr;
+
+    if (old_blkaddr == NULL_ADDR || old_blkaddr == NEW_ADDR)
+        return -ENOENT;
+    if (GET_SEGNO(sbi, old_blkaddr) == NULL_SEGNO)
+        return -ENOENT;
+
+    xa_lock(&meta->revmap);
+    rev_entry = xa_load(&meta->revmap, old_blkaddr);
+    if (rev_entry)
+        found_fp = rev_entry->fp;
+    xa_unlock(&meta->revmap);
+
+    if (!rev_entry)
+        return -ENOENT;
+
+    rht_entry = rhashtable_lookup(&meta->rht, &found_fp, gogeta_rht_params);
+    if (!rht_entry) {
+        f2fs_warn(sbi, "GogetaFS GC: missing fp entry for block %u",
+                  old_blkaddr);
+        return -EFSCORRUPTED;
+    }
+
+    rht_blkaddr = le64_to_cpu(rht_entry->blocknr);
+    if (rht_blkaddr != old_blkaddr) {
+        f2fs_warn(sbi,
+                  "GogetaFS GC: revmap/rht mismatch old=%u rht=%u fp=%llx",
+                  old_blkaddr, rht_blkaddr, found_fp.value);
+        return -EFSCORRUPTED;
+    }
+
+    if (atomic64_read(&rht_entry->refcount) != 1)
+        return -EAGAIN;
+
+    *fp = found_fp;
+    return 0;
+}
+
+int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
+                          block_t new_blkaddr, struct gogeta_fp fp)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_revmap_entry *rev_entry;
+    struct gogeta_rht_entry *rht_entry;
+    void *old_slot;
+    void *erased;
+    block_t rht_blkaddr;
+
+    if (old_blkaddr == new_blkaddr)
+        return -EAGAIN;
+
+    xa_lock(&meta->revmap);
+    rev_entry = xa_load(&meta->revmap, old_blkaddr);
+    xa_unlock(&meta->revmap);
+    if (!rev_entry)
+        return -ENOENT;
+    if (rev_entry->fp.value != fp.value)
+        return -EFSCORRUPTED;
+
+    rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
+    if (!rht_entry)
+        return -EFSCORRUPTED;
+
+    rht_blkaddr = le64_to_cpu(rht_entry->blocknr);
+    if (rht_blkaddr != old_blkaddr)
+        return -EFSCORRUPTED;
+
+    if (atomic64_read(&rht_entry->refcount) != 1)
+        return -EAGAIN;
+
+    old_slot = xa_store(&meta->revmap, new_blkaddr, rev_entry, GFP_ATOMIC);
+    if (xa_is_err(old_slot))
+        return xa_err(old_slot);
+    if (old_slot) {
+        xa_store(&meta->revmap, new_blkaddr, old_slot, GFP_ATOMIC);
+        return -EEXIST;
+    }
+
+    erased = xa_erase(&meta->revmap, old_blkaddr);
+    if (erased != rev_entry) {
+        xa_erase(&meta->revmap, new_blkaddr);
+        if (erased)
+            xa_store(&meta->revmap, old_blkaddr, erased, GFP_ATOMIC);
+        else
+            xa_store(&meta->revmap, old_blkaddr, rev_entry, GFP_ATOMIC);
+        return -EFSCORRUPTED;
+    }
+
+    rev_entry->blocknr = new_blkaddr;
+    rht_entry->blocknr = cpu_to_le64(new_blkaddr);
+    return 0;
 }
 
 static void __gogeta_alloc_and_write(struct dnode_of_data *dn, struct f2fs_io_info *fio)

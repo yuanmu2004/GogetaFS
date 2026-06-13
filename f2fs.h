@@ -1044,6 +1044,7 @@ enum cp_reason_type {
 	CP_FASTBOOT_MODE,
 	CP_SPEC_LOG_NUM,
 	CP_RECOVER_DIR,
+	CP_XATTR_DIR,
 };
 
 enum iostat_type {
@@ -1206,6 +1207,7 @@ struct gogeta_meta {
 	struct xatable map_blocknr_to_pentry; // for accelerating mount time to hold rev entries
 
 	atomic64_t thread_num;
+	struct dentry *debugfs_dir;
 };
 
 struct f2fs_sb_info {
@@ -3176,6 +3178,7 @@ void f2fs_do_write_node_page(unsigned int nid, struct f2fs_io_info *fio);
 void f2fs_outplace_write_data(struct dnode_of_data *dn,
 			struct f2fs_io_info *fio);
 int f2fs_inplace_write_data(struct f2fs_io_info *fio);
+void do_write_page(struct f2fs_summary *sum, struct f2fs_io_info *fio);
 void f2fs_do_replace_block(struct f2fs_sb_info *sbi, struct f2fs_summary *sum,
 			block_t old_blkaddr, block_t new_blkaddr,
 			bool recover_curseg, bool recover_newaddr);
@@ -3302,8 +3305,20 @@ void gogeta_meta_free(struct gogeta_meta *meta);
 bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr);
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr);
 int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr);
+int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
+			struct gogeta_fp *fp);
+int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
+			block_t new_blkaddr, struct gogeta_fp fp);
 int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio);
+
+/*
+ * gogeta_debug.c
+ */
+void __init gogeta_debugfs_init(void);
+void gogeta_debugfs_exit(void);
+int gogeta_debugfs_register(struct f2fs_sb_info *sbi);
+void gogeta_debugfs_unregister(struct f2fs_sb_info *sbi);
 
 /*
  * gc.c

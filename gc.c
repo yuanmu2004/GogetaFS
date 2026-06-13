@@ -924,6 +924,127 @@ out:
 	return err;
 }
 
+static int move_gogeta_data_page(struct inode *inode, block_t bidx,
+				int gc_type, unsigned int segno, int off)
+{
+	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+	struct f2fs_io_info fio = {
+		.sbi = sbi,
+		.ino = inode->i_ino,
+		.type = DATA,
+		.temp = COLD,
+		.op = REQ_OP_WRITE,
+		.op_flags = REQ_SYNC,
+		.old_blkaddr = NULL_ADDR,
+		.page = NULL,
+		.encrypted_page = NULL,
+		.need_lock = LOCK_REQ,
+		.in_list = false,
+		.retry = false,
+		.io_type = FS_GC_DATA_IO,
+	};
+	struct dnode_of_data dn;
+	struct f2fs_summary sum;
+	struct node_info ni;
+	struct gogeta_fp fp;
+	struct page *page;
+	block_t old_blkaddr;
+	bool is_dirty;
+	int err = 0;
+
+	if (gc_type == BG_GC)
+		return -EAGAIN;
+
+	page = f2fs_get_lock_data_page(inode, bidx, true);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+
+	if (!check_valid_map(sbi, segno, off)) {
+		err = -ENOENT;
+		goto out;
+	}
+
+	if (f2fs_is_atomic_file(inode)) {
+		F2FS_I(inode)->i_gc_failures[GC_FAILURE_ATOMIC]++;
+		sbi->skipped_atomic_files[gc_type]++;
+		err = -EAGAIN;
+		goto out;
+	}
+	if (f2fs_is_pinned_file(inode)) {
+		f2fs_pin_file_control(inode, true);
+		err = -EAGAIN;
+		goto out;
+	}
+
+	set_new_dnode(&dn, inode, NULL, NULL, 0);
+	err = f2fs_get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
+	if (err)
+		goto out;
+
+	old_blkaddr = dn.data_blkaddr;
+	if (unlikely(old_blkaddr == NULL_ADDR)) {
+		ClearPageUptodate(page);
+		err = -ENOENT;
+		goto put_out;
+	}
+	if (old_blkaddr != START_BLOCK(sbi, segno) + off) {
+		err = -ENOENT;
+		goto put_out;
+	}
+
+	err = gogeta_gc_prepare_move(sbi, old_blkaddr, &fp);
+	if (err)
+		goto put_out;
+
+	f2fs_wait_on_page_writeback(page, DATA, true, true);
+	f2fs_wait_on_block_writeback(inode, old_blkaddr);
+
+	err = f2fs_get_node_info(sbi, dn.nid, &ni);
+	if (err)
+		goto put_out;
+
+	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
+	dn.fp = fp;
+	fio.page = page;
+	fio.old_blkaddr = old_blkaddr;
+	fio.version = ni.version;
+	is_dirty = PageDirty(page);
+
+	set_page_dirty(page);
+	if (clear_page_dirty_for_io(page)) {
+		inode_dec_dirty_pages(inode);
+		f2fs_remove_dirty_inode(inode);
+	}
+	set_cold_data(page);
+	set_page_writeback(page);
+	ClearPageError(page);
+
+	f2fs_wait_on_page_writeback(dn.node_page, NODE, true, true);
+	do_write_page(&sum, &fio);
+
+	err = gogeta_gc_commit_move(sbi, old_blkaddr, fio.new_blkaddr, fp);
+	if (err) {
+		f2fs_do_replace_block(sbi, &sum, fio.new_blkaddr, old_blkaddr,
+								true, true);
+		clear_cold_data(page);
+		if (is_dirty)
+			set_page_dirty(page);
+		goto put_out;
+	}
+
+	f2fs_update_iostat(sbi, FS_GC_DATA_IO, F2FS_BLKSIZE);
+
+	f2fs_update_data_blkaddr(&dn, fio.new_blkaddr);
+	set_inode_flag(inode, FI_APPEND_WRITE);
+	if (page->index == 0)
+		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
+put_out:
+	f2fs_put_dnode(&dn);
+out:
+	f2fs_put_page(page, 1);
+	return err;
+}
+
 static int move_data_page(struct inode *inode, block_t bidx, int gc_type,
 							unsigned int segno, int off)
 {
@@ -1134,7 +1255,15 @@ next_step:
 
 			start_bidx = f2fs_start_bidx_of_node(nofs, inode)
 								+ ofs_in_node;
-			if (f2fs_post_read_required(inode))
+			if (S_ISREG(inode->i_mode) &&
+					gogeta_block_owned(sbi, start_addr + off)) {
+				if (f2fs_post_read_required(inode))
+					err = -EAGAIN;
+				else
+					err = move_gogeta_data_page(inode,
+							start_bidx, gc_type,
+							segno, off);
+			} else if (f2fs_post_read_required(inode))
 				err = move_data_block(inode, start_bidx,
 							gc_type, segno, off);
 			else

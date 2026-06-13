@@ -1117,7 +1117,8 @@ static void f2fs_put_super(struct super_block *sb)
 	bool dropped;
 	
 	f2fs_info(sbi, "Unmounting file system");
-	
+
+	gogeta_debugfs_unregister(sbi);
 	gogeta_meta_free(&sbi->gogeta_meta);
 
 	/* unregister procfs/sysfs entries in advance to avoid race case */
@@ -3548,6 +3549,10 @@ try_onemore:
 	if (err)
 		goto free_root_inode;
 
+	err = gogeta_debugfs_register(sbi);
+	if (err)
+		goto free_sysfs_node;
+
 #ifdef CONFIG_QUOTA
 	/* Enable quota usage during mount */
 	if (f2fs_sb_has_quota_ino(sbi) && !f2fs_readonly(sb)) {
@@ -3658,6 +3663,9 @@ free_meta:
 	if (f2fs_sb_has_quota_ino(sbi) && !f2fs_readonly(sb))
 		f2fs_quota_off_umount(sbi->sb);
 #endif
+	gogeta_debugfs_unregister(sbi);
+free_sysfs_node:
+	f2fs_unregister_sysfs(sbi);
 	/*
 	 * Some dirty meta pages can be produced by f2fs_recover_orphan_inodes()
 	 * failed by EIO. Then, iput(node_inode) can trigger balance_fs_bg()
@@ -3667,7 +3675,6 @@ free_meta:
 	truncate_inode_pages_final(META_MAPPING(sbi));
 	/* evict some inodes being cached by GC */
 	evict_inodes(sb);
-	f2fs_unregister_sysfs(sbi);
 free_root_inode:
 	dput(sb->s_root);
 	sb->s_root = NULL;
@@ -3813,9 +3820,10 @@ static int __init init_f2fs_fs(void)
 	err = register_shrinker(&f2fs_shrinker_info);
 	if (err)
 		goto free_sysfs;
+	gogeta_debugfs_init();
 	err = register_filesystem(&f2fs_fs_type);
 	if (err)
-		goto free_shrinker;
+		goto free_gogeta_debugfs;
 	f2fs_create_root_stats();
 	err = f2fs_init_post_read_processing();
 	if (err)
@@ -3825,6 +3833,8 @@ static int __init init_f2fs_fs(void)
 free_root_stats:
 	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
+free_gogeta_debugfs:
+	gogeta_debugfs_exit();
 free_shrinker:
 	unregister_shrinker(&f2fs_shrinker_info);
 free_sysfs:
@@ -3846,6 +3856,7 @@ fail:
 static void __exit exit_f2fs_fs(void)
 {
 	f2fs_destroy_post_read_processing();
+	gogeta_debugfs_exit();
 	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
 	unregister_shrinker(&f2fs_shrinker_info);
@@ -3865,4 +3876,3 @@ MODULE_AUTHOR("Samsung Electronics's Praesto Team");
 MODULE_DESCRIPTION("Flash Friendly File System");
 MODULE_LICENSE("GPL");
 MODULE_SOFTDEP("pre: crc32");
-
