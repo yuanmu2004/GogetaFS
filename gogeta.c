@@ -422,7 +422,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
     old_slot = xa_store(&meta->revmap, new_blkaddr, rev_entry, GFP_ATOMIC);
     if (xa_is_err(old_slot)) {
         f2fs_warn(sbi,
-                  "GogetaFS DBG: gc_commit_store_new_failed old=%u new=%u fp=%llx err=%ld",
+                  "GogetaFS DBG: gc_commit_store_new_failed old=%u new=%u fp=%llx err=%d",
                   old_blkaddr, new_blkaddr, fp.value, xa_err(old_slot));
         return xa_err(old_slot);
     }

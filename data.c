@@ -740,6 +740,8 @@ static void __set_data_blkaddr(struct dnode_of_data *dn)
 	struct f2fs_node *rn = F2FS_NODE(dn->node_page);
 	struct f2fs_entry *addr_array;
 	int base = 0;
+	block_t old_blkaddr;
+	block_t lblk;
 
 	if (IS_INODE(dn->node_page) && f2fs_has_extra_attr(dn->inode))
 		base = get_extra_isize(dn->inode);
@@ -748,6 +750,22 @@ static void __set_data_blkaddr(struct dnode_of_data *dn)
 	addr_array = blkaddr_in_node(rn);
 	
 	// pr_alert("f2fs: %s: nid: %lu, ino: %lu, addr_array: %llx, ofs_in_node: %lu, target: %lu\n", __func__, dn->nid, dn->inode->i_ino, addr_array, dn->ofs_in_node, dn->data_blkaddr);
+
+	old_blkaddr = le32_to_cpu(addr_array[base + dn->ofs_in_node].blocknr);
+	lblk = f2fs_start_bidx_of_node(ofs_of_node(dn->node_page), dn->inode) +
+		dn->ofs_in_node;
+	if ((dn->inode->i_ino == 4 && lblk == 7) ||
+			old_blkaddr == 528387 || dn->data_blkaddr == 528387 ||
+			old_blkaddr == 20931 || dn->data_blkaddr == 20931) {
+		f2fs_warn(F2FS_I_SB(dn->inode),
+			"GogetaFS DBG: node_addr_update ino=%lu lblk=%u nid=%u ofs_in_node=%u old=%u new=%u old_owned=%d new_owned=%d fp=%llx",
+			dn->inode->i_ino, lblk, dn->nid, dn->ofs_in_node,
+			old_blkaddr, dn->data_blkaddr,
+			gogeta_block_owned(F2FS_I_SB(dn->inode), old_blkaddr),
+			gogeta_block_owned(F2FS_I_SB(dn->inode), dn->data_blkaddr),
+			dn->fp.value);
+		dump_stack();
+	}
 
 	addr_array[base + dn->ofs_in_node].blocknr = cpu_to_le32(dn->data_blkaddr);
 	addr_array[base + dn->ofs_in_node].fp = dn->fp;
