@@ -236,6 +236,21 @@ static bool gogeta_dbg_track_block(block_t blkaddr)
     return blkaddr == 528387 || blkaddr == 20931;
 }
 
+static bool gogeta_dbg_track_fp(struct gogeta_fp fp)
+{
+    return fp.value == 0x1ccd96e66c724bcfULL ||
+           fp.value == 0xba37060990eb4b60ULL;
+}
+
+static bool gogeta_dbg_track_entry(struct gogeta_rht_entry *entry)
+{
+    if (!entry)
+        return false;
+
+    return gogeta_dbg_track_fp(entry->fp) ||
+           gogeta_dbg_track_block(le64_to_cpu(entry->blocknr));
+}
+
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
@@ -492,7 +507,8 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
     rev_entry->blocknr = new_blkaddr;
     rht_entry->blocknr = cpu_to_le64(new_blkaddr);
     if (gogeta_dbg_track_block(old_blkaddr) ||
-            gogeta_dbg_track_block(new_blkaddr))
+            gogeta_dbg_track_block(new_blkaddr) ||
+            gogeta_dbg_track_fp(fp))
         f2fs_warn(sbi,
                   "GogetaFS DBG: gc_commit_target_ok old=%u new=%u fp=%llx ref=%lld",
                   old_blkaddr, new_blkaddr, fp.value,
@@ -551,6 +567,12 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     blocknr = fio->new_blkaddr;
     block_allocated = true;
 
+    if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
+        f2fs_warn(fio->sbi,
+                  "GogetaFS DBG: new_block_alloc ino=%lu index=%lu blocknr=%lu fp=%llx old=%u",
+                  dn->inode->i_ino, fio->page->index, blocknr, fp.value,
+                  fio->old_blkaddr);
+
     gogeta_init_entry(rht_entry, fp, blocknr);
 
     rev_entry->blocknr = blocknr;
@@ -565,8 +587,19 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     if (old_rev_entry) {
         ret = -EEXIST;
         xa_store(&meta->revmap, blocknr, old_rev_entry, GFP_ATOMIC);
+        if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp)) {
+            f2fs_warn(fio->sbi,
+                      "GogetaFS DBG: new_block_revmap_slot_exists blocknr=%lu fp=%llx old_slot=%px",
+                      blocknr, fp.value, old_rev_entry);
+            dump_stack();
+        }
         goto fail2;
     }
+
+    if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
+        f2fs_warn(fio->sbi,
+                  "GogetaFS DBG: new_block_revmap_store blocknr=%lu fp=%llx rev=%px",
+                  blocknr, fp.value, rev_entry);
 
     ret = rhashtable_lookup_insert_key(&meta->rht, &fp, &rht_entry->node,
                                        gogeta_rht_params);
@@ -574,12 +607,22 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
         printk("Block %lu with fp %llx fail to insert into rhashtable "
                "with error code %d\n",
                blocknr, fp.value, ret);
+        if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp)) {
+            f2fs_warn(fio->sbi,
+                      "GogetaFS DBG: new_block_rht_insert_fail_erase blocknr=%lu fp=%llx ret=%d rev=%px",
+                      blocknr, fp.value, ret, rev_entry);
+            dump_stack();
+        }
         xa_erase(&meta->revmap, rev_entry->blocknr);
         goto fail2;
     }
 
     refcount = atomic64_cmpxchg(&rht_entry->refcount, 0, 1);
     BUG_ON(refcount != 0);
+    if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
+        f2fs_warn(fio->sbi,
+                  "GogetaFS DBG: new_block_rht_insert_ok blocknr=%lu fp=%llx ref=1 rht=%px rev=%px",
+                  blocknr, fp.value, rht_entry, rev_entry);
 
     return 0;
 
@@ -633,6 +676,12 @@ retry:
     }
 
     blocknr = rht_entry->blocknr;
+    if (gogeta_dbg_track_entry(rht_entry))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: dedup_lookup_hit ino=%lu index=%lu fp=%llx blocknr=%lu ref=%lld fio_new=%u",
+                  inode->i_ino, fio->page->index, fp.value, blocknr,
+                  (long long)atomic64_read(&rht_entry->refcount),
+                  fio->new_blkaddr);
 
     BUG_ON(blocknr == 0);
     BUG_ON(sb->s_blocksize != PAGE_SIZE);
@@ -860,6 +909,13 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
     }
 
     speculative_blocknr = speculative_pentry->blocknr;
+    if (gogeta_dbg_track_entry(speculative_pentry))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: hint_check_start ino=%lu index=%lu fp=%llx blocknr=%lu ref=%lld fio_new=%u",
+                  dn->inode->i_ino, fio->page->index,
+                  speculative_pentry->fp.value, speculative_blocknr,
+                  (long long)atomic64_read(&speculative_pentry->refcount),
+                  fio->new_blkaddr);
     BUG_ON(speculative_blocknr == 0);
     // It is guaranteed that the block will not be freed,
     // because we are holding the RCU read lock.
@@ -872,6 +928,13 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
         rcu_read_unlock();
         return 0;
     }
+    if (gogeta_dbg_track_entry(speculative_pentry))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: hint_ref_inc ino=%lu index=%lu fp=%llx blocknr=%lu new_ref=%lld fio_new=%u",
+                  dn->inode->i_ino, fio->page->index,
+                  speculative_pentry->fp.value, speculative_blocknr,
+                  (long long)atomic64_read(&speculative_pentry->refcount),
+                  fio->new_blkaddr);
 
     // The blocknr will not be released now, because we are referencing it.
     rcu_read_unlock();
@@ -888,15 +951,34 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
 
     if (ret < 0) {
         atomic64_add_return(-1, &speculative_pentry->refcount);
+        if (gogeta_dbg_track_entry(speculative_pentry))
+            f2fs_warn(sbi,
+                      "GogetaFS DBG: hint_cmp_error_dec ino=%lu index=%lu fp=%llx blocknr=%lu new_ref=%lld",
+                      dn->inode->i_ino, fio->page->index,
+                      speculative_pentry->fp.value, speculative_blocknr,
+                      (long long)atomic64_read(&speculative_pentry->refcount));
         return -EFAULT;
     }
 
     if (ret != 0) {
         atomic64_add_return(-1, &speculative_pentry->refcount);
+        if (gogeta_dbg_track_entry(speculative_pentry))
+            f2fs_warn(sbi,
+                      "GogetaFS DBG: hint_miss_dec ino=%lu index=%lu fp=%llx blocknr=%lu new_ref=%lld",
+                      dn->inode->i_ino, fio->page->index,
+                      speculative_pentry->fp.value, speculative_blocknr,
+                      (long long)atomic64_read(&speculative_pentry->refcount));
         return 0;
     }
 
     fio->last_accessed = speculative_pentry;
+    if (gogeta_dbg_track_entry(speculative_pentry))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: hint_match ino=%lu index=%lu fp=%llx blocknr=%lu ref=%lld fio_new=%u",
+                  dn->inode->i_ino, fio->page->index,
+                  speculative_pentry->fp.value, speculative_blocknr,
+                  (long long)atomic64_read(&speculative_pentry->refcount),
+                  fio->new_blkaddr);
 
     return 1;
 }
@@ -925,6 +1007,13 @@ static int handle_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, atomi
         return ret;
 
     if (ret == 1) {
+        if (gogeta_dbg_track_entry(speculative_pentry))
+            f2fs_warn(fio->sbi,
+                      "GogetaFS DBG: hint_return_match ino=%lu index=%lu fp=%llx blocknr=%llu fio_new=%u duplicated=%d",
+                      dn->inode->i_ino, fio->page->index,
+                      speculative_pentry->fp.value,
+                      (unsigned long long)le64_to_cpu(speculative_pentry->blocknr),
+                      fio->new_blkaddr, fio->duplicated);
         __incr_trust_degree(meta, next_hint, addr, trust_degree);
         incr_stream_trust_degree(fio);
         return 0;
