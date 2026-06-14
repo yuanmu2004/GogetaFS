@@ -199,6 +199,12 @@ cd /home/sean/GogetaFS-DevTests
 bash host/run_suite.sh replay_gc > results/replay_gc.host.log 2>&1
 ```
 
+运行结束后同样要确认 replay 阶段和 GC 计数：
+
+```bash
+rg -n "replay\\+gc trace slice|multi replay\\+gc slice|confirmed GC happened|before:|after:" results/replay_gc.host.log
+```
+
 失败排查顺序：
 
 1. 先看对应 `results/*.host.log`
@@ -275,6 +281,21 @@ Timed out waiting for guest SSH.
 3. 检查 `results/femu.log` 是否已经出现 login prompt 或 sshd 启动信息
 4. 如果 guest 已启动但 SSH 仍失败，检查端口、认证方式、cloud-init seed 和 `GOGETA_SSH_OPTS`
 
+### 端口转发失败
+
+现象：
+
+```text
+qemu-system-x86_64: -net user,hostfwd=tcp::10022-:22: Could not set up host forwarding rule
+```
+
+处理：
+
+1. 确认没有可复用 guest：`ssh -p 10022 ... ubuntu@127.0.0.1 true`
+2. 检查占用：`ss -ltnp | rg ':10022'`
+3. 如果端口不可用，在本机 `config.env` 中临时改用另一个端口，例如 `GOGETA_SSH_PORT=10023`
+4. 不需要修改 `config.example.env`，除非决定长期更换默认端口
+
 ### no-ssd 内存 pin 失败
 
 当前流程不使用 no-ssd。如果误用了 no-ssd，可能看到类似：
@@ -323,6 +344,16 @@ Failed to pin the memory backend to the host DRAM
   - 每个 case 后的三个默认 invariant 全部 PASS
   - mount 结果包含 `mode=lfs`
   - dmesg 未匹配到 refcount/SIT/revmap/BUG/ERROR 相关异常
-- `replay_gc` 的确认逻辑已接入，但当前 DevTests 目录没有可执行的 `tools/replay`，真实 replay+GC 仍需先补齐 replay 工具
+- guest 内 `replay_gc` 通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-210709-replay_gc`
+  - 已补齐 `tools/replay`
+  - `001_replay_then_gc.sh` PASS，使用 `homes-5000.hitsztrace` 5000 行切片，并确认 GC 发生：`gc_calls 0 -> 25`，`moved_blocks 0 -> 3000`
+  - `002_multi_trace_replay_gc.sh` PASS，依次使用 `homes-1000.hitsztrace`、`webmail-1000.blkparse`、`cheetah-1000.blkparse`
+  - multi-trace 中三段 replay 后均确认 GC 发生：
+    - homes: `gc_calls 0 -> 1`，`moved_blocks 0 -> 24`
+    - webmail: `gc_calls 3 -> 20`，`moved_blocks 213 -> 2766`
+    - cheetah: `gc_calls 22 -> 39`，`moved_blocks 3264 -> 7525`
+  - 每个 case 后的三个默认 invariant 全部 PASS
+  - mount 结果包含 `mode=lfs`
+  - dmesg 未匹配到 refcount/SIT/revmap/BUG/ERROR 相关异常
 
 guest 内完整 `unit_ext`、`gc`、`replay_gc` 的最新结果应以每轮测试生成的 `results/*` 目录为准。
