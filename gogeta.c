@@ -231,6 +231,11 @@ bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr)
     return owned;
 }
 
+static bool gogeta_dbg_track_block(block_t blkaddr)
+{
+    return blkaddr == 528387 || blkaddr == 20931;
+}
+
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
@@ -252,17 +257,35 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
     xa_unlock(&meta->revmap);
 
     if (!rev_entry) {
+        if (gogeta_dbg_track_block(blkaddr)) {
+            f2fs_warn(sbi,
+                      "GogetaFS DBG: put_no_revmap blkaddr=%u invalidating=1",
+                      blkaddr);
+            dump_stack();
+        }
         f2fs_invalidate_blocks_raw(sbi, blkaddr);
         return 0;
     }
 
+    if (gogeta_dbg_track_block(blkaddr))
+        f2fs_warn(sbi, "GogetaFS DBG: put_start blkaddr=%u fp=%llx",
+                  blkaddr, fp.value);
+
     rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
     if (!rht_entry) {
         f2fs_warn(sbi, "GogetaFS: missing fp entry for block %u", blkaddr);
+        if (gogeta_dbg_track_block(blkaddr))
+            f2fs_warn(sbi,
+                      "GogetaFS DBG: put_missing_rht blkaddr=%u fp=%llx",
+                      blkaddr, fp.value);
         return -EFSCORRUPTED;
     }
 
     refcount = atomic64_add_return(-1, &rht_entry->refcount);
+    if (gogeta_dbg_track_block(blkaddr))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: put_ref_dec blkaddr=%u fp=%llx new_ref=%lld",
+                  blkaddr, fp.value, (long long)refcount);
 
     BUG_ON(refcount < 0);
     if (refcount != 0)
@@ -276,6 +299,10 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
     xa_lock(&meta->revmap);
     rev_entry = __xa_erase(&meta->revmap, blkaddr);
     xa_unlock(&meta->revmap);
+    if (gogeta_dbg_track_block(blkaddr))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: put_ref_zero_erase blkaddr=%u fp=%llx erased=%px",
+                  blkaddr, fp.value, rev_entry);
     if (rev_entry)
         gogeta_revmap_entry_free(meta, rev_entry);
 
@@ -557,6 +584,7 @@ int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio)
     struct gogeta_fp fp;
     unsigned long blocknr;
     struct buffer_head *bh;
+    s64 old_ref;
     int ret;
 
     /* wait for GCed page writeback via META_MAPPING */
@@ -611,7 +639,15 @@ retry:
 
     // refcount
     if (fio->duplicated) {
-        if (atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0) == 0) {
+        old_ref = atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0);
+
+        if (gogeta_dbg_track_block(blocknr))
+            f2fs_warn(sbi,
+                      "GogetaFS DBG: dedup_ref_inc blocknr=%lu fp=%llx old_ref=%lld new_ref=%lld ino=%lu index=%lu",
+                      blocknr, fp.value, (long long)old_ref,
+                      (long long)(old_ref ? old_ref + 1 : old_ref),
+                      inode->i_ino, fio->page->index);
+        if (old_ref == 0) {
             rcu_read_unlock();
             goto retry;
         }
