@@ -371,5 +371,16 @@ Failed to pin the memory backend to the host DRAM
   - 只跑 `webmail-20000.blkparse` 的 `replay_gc` 通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-221621-replay_gc`
   - 只跑 `002_multi_trace_replay_gc.sh`，且列表为 `homes-20000.hitsztrace` 后接 `webmail-20000.blkparse`，通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-222116-replay_gc`
   - 因此失败更像依赖完整 suite 中前置 `001_replay_then_gc.sh` 的 GC/清理/重挂载后的磁盘布局或 SIT 状态，而不是 `webmail-20000` 单独即可触发
+- 2026-06-15 为 debug replay 增加源码和失败上下文日志后，复跑 20000 行完整 `replay_gc`：
+  - host 编译出的 `tools/replay` 在 Ubuntu 20.04 guest 中因 glibc 版本不匹配无法运行，错误为 `GLIBC_2.38`/`GLIBC_2.34` not found
+  - 已修正 DevTests 测试流：`host/run_suite.sh` 在 `sync_repo.sh` 后执行 `make -B -C "$GOGETA_GUEST_TESTS/tools" replay`，保证 replay 二进制在 guest 内强制重建
+  - 有效复跑结果目录：`/home/sean/GogetaFS-DevTests/results/20260615-004804-replay_gc`
+  - host 日志：`/home/sean/GogetaFS-DevTests/results/replay_gc_20k_debug_forced.host.log`
+  - `001_replay_then_gc.sh` PASS，并确认 GC 发生：`gc_calls 0 -> 27`，`moved_blocks 0 -> 3719`
+  - `002_multi_trace_replay_gc.sh` 在第二段 `webmail-20000.blkparse` 失败，replay 失败点为原始 trace 第 758 行：`lba=56`，`offset=28672`，`bytes=4096`，`md5_prefix=f7e83a4d4fe0a40a`
+  - 内核定位日志显示最终 `pwrite64` 报错时，`f2fs_map_blocks()` 中的失效映射为：`ino=4`，`lblk=7`，`blkaddr=528387`，`segno=1013`，`off=3`，`nid=4`，`ofs_in_node=7`，`owned=0`
+  - dmesg 还出现一次 writeback 路径的 `blkaddr=20931, sit bitmap:0`
+  - 失败后 Gogeta debugfs invariant 仍 PASS：`rht_entries=27143`，`revmap_entries=27143`，`checked_sit_valid=54286`，`errors=0`
+  - 本轮 dmesg 中没有 `gc_move_*` 或 `gc_commit_*` 日志，说明这个失效映射在最终报错时不属于当前 Gogeta revmap/rht 管理块，下一步应追踪 inode/node 映射何时保留了已被 SIT 清除的 blocknr
 
 guest 内完整 `unit_ext`、`gc`、`replay_gc` 的最新结果应以每轮测试生成的 `results/*` 目录为准。
