@@ -1233,6 +1233,13 @@ next_block:
 
 	if (__is_valid_data_blkaddr(blkaddr) &&
 		!f2fs_is_valid_blkaddr(sbi, blkaddr, DATA_GENERIC_ENHANCE)) {
+		f2fs_warn(sbi,
+			"GogetaFS DBG: map_invalid ino=%lu lblk=%lu blkaddr=%u segno=%u off=%u nid=%u ofs_in_node=%u create=%d flag=%d may_create=%d owned=%d",
+			inode->i_ino, (unsigned long)pgofs, blkaddr,
+			GET_SEGNO(sbi, blkaddr),
+			GET_BLKOFF_FROM_SEG0(sbi, blkaddr),
+			dn.nid, dn.ofs_in_node, create, flag,
+			map->m_may_create, gogeta_block_owned(sbi, blkaddr));
 		err = -EFSCORRUPTED;
 		goto sync_out;
 	}

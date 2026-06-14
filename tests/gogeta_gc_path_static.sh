@@ -30,7 +30,7 @@ require_pattern "gogeta_gc_commit_move" \
     "gogeta.c" \
     "gogeta.c must commit fp->p and p->fp metadata during GC migration"
 
-require_pattern "atomic64_read\\(&rht_entry->refcount\\) != 1" \
+require_pattern "refcount != 1" \
     "gogeta.c" \
     "Gogeta GC migration must skip shared blocks until owner-list migration exists"
 

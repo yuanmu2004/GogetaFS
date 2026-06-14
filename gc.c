@@ -988,13 +988,21 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 		goto put_out;
 	}
 	if (old_blkaddr != START_BLOCK(sbi, segno) + off) {
+		f2fs_info(sbi,
+			"GogetaFS DBG: gc_move_stale ino=%lu bidx=%u expected=%u actual=%u segno=%u off=%d",
+			inode->i_ino, bidx, START_BLOCK(sbi, segno) + off,
+			old_blkaddr, segno, off);
 		err = -ENOENT;
 		goto put_out;
 	}
 
 	err = gogeta_gc_prepare_move(sbi, old_blkaddr, &fp);
-	if (err)
+	if (err) {
+		f2fs_info(sbi,
+			"GogetaFS DBG: gc_move_prepare_err ino=%lu bidx=%u old=%u segno=%u off=%d err=%d",
+			inode->i_ino, bidx, old_blkaddr, segno, off, err);
 		goto put_out;
+	}
 
 	f2fs_wait_on_page_writeback(page, DATA, true, true);
 	f2fs_wait_on_block_writeback(inode, old_blkaddr);
@@ -1010,6 +1018,11 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	fio.version = ni.version;
 	is_dirty = PageDirty(page);
 
+	f2fs_info(sbi,
+		"GogetaFS DBG: gc_move_begin ino=%lu bidx=%u old=%u segno=%u off=%d nid=%u ofs_in_node=%u fp=%llx dirty=%d",
+		inode->i_ino, bidx, old_blkaddr, segno, off, dn.nid,
+		dn.ofs_in_node, fp.value, is_dirty);
+
 	set_page_dirty(page);
 	if (clear_page_dirty_for_io(page)) {
 		inode_dec_dirty_pages(inode);
@@ -1022,8 +1035,16 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	f2fs_wait_on_page_writeback(dn.node_page, NODE, true, true);
 	do_write_page(&sum, &fio);
 
+	f2fs_info(sbi,
+		"GogetaFS DBG: gc_move_written ino=%lu bidx=%u old=%u new=%u fp=%llx",
+		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
+
 	err = gogeta_gc_commit_move(sbi, old_blkaddr, fio.new_blkaddr, fp);
 	if (err) {
+		f2fs_warn(sbi,
+			"GogetaFS DBG: gc_move_commit_err ino=%lu bidx=%u old=%u new=%u fp=%llx err=%d",
+			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
+			fp.value, err);
 		f2fs_do_replace_block(sbi, &sum, fio.new_blkaddr, old_blkaddr,
 								true, true);
 		clear_cold_data(page);
@@ -1031,6 +1052,10 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 			set_page_dirty(page);
 		goto put_out;
 	}
+
+	f2fs_info(sbi,
+		"GogetaFS DBG: gc_move_commit_ok ino=%lu bidx=%u old=%u new=%u fp=%llx",
+		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
 
 	f2fs_update_iostat(sbi, FS_GC_DATA_IO, F2FS_BLKSIZE);
 
