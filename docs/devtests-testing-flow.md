@@ -355,5 +355,21 @@ Failed to pin the memory backend to the host DRAM
   - 每个 case 后的三个默认 invariant 全部 PASS
   - mount 结果包含 `mode=lfs`
   - dmesg 未匹配到 refcount/SIT/revmap/BUG/ERROR 相关异常
+- guest 内扩大到 20000 行切片后，完整 `replay_gc` 可复现失败，结果目录：
+  - `/home/sean/GogetaFS-DevTests/results/20260614-221036-replay_gc`
+  - `/home/sean/GogetaFS-DevTests/results/20260614-222555-replay_gc`
+  - host 日志分别为：
+    - `/home/sean/GogetaFS-DevTests/results/replay_gc_20k.host.log`
+    - `/home/sean/GogetaFS-DevTests/results/replay_gc_20k_rerun.host.log`
+  - `001_replay_then_gc.sh` 的 `homes-20000.hitsztrace` 均 PASS，并确认 GC 发生
+  - 失败点均在 `002_multi_trace_replay_gc.sh` 中，先完成 `homes-20000.hitsztrace` 后，在 `webmail-20000.blkparse` replay 写入阶段失败
+  - 用户态错误为 `pwrite: Structure needs cleaning`
+  - dmesg 中稳定出现 `F2FS-fs (nvme0n1): Inconsistent error blkaddr:528387, sit bitmap:0`
+  - 失败后 `check_gogeta_debugfs.sh` 仍 PASS，例如 `rht_entries=25429`、`revmap_entries=25429`、`checked_sit_valid=50858`、`errors=0`
+  - 这说明当前 Gogeta debugfs invariant 没有覆盖该类 F2FS SIT bitmap 不一致，后续分析不能只依赖 Gogeta invariant
+- 隔离验证：
+  - 只跑 `webmail-20000.blkparse` 的 `replay_gc` 通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-221621-replay_gc`
+  - 只跑 `002_multi_trace_replay_gc.sh`，且列表为 `homes-20000.hitsztrace` 后接 `webmail-20000.blkparse`，通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-222116-replay_gc`
+  - 因此失败更像依赖完整 suite 中前置 `001_replay_then_gc.sh` 的 GC/清理/重挂载后的磁盘布局或 SIT 状态，而不是 `webmail-20000` 单独即可触发
 
 guest 内完整 `unit_ext`、`gc`、`replay_gc` 的最新结果应以每轮测试生成的 `results/*` 目录为准。
