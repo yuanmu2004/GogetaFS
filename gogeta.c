@@ -352,6 +352,13 @@ int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
     if (!rev_entry)
         return -ENOENT;
 
+    if (gogeta_dbg_track_block(old_blkaddr)) {
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: gc_prepare_target old=%u fp=%llx",
+                  old_blkaddr, found_fp.value);
+        dump_stack();
+    }
+
     rht_entry = rhashtable_lookup(&meta->rht, &found_fp, gogeta_rht_params);
     if (!rht_entry) {
         f2fs_warn(sbi, "GogetaFS GC: missing fp entry for block %u",
@@ -404,6 +411,14 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
                   "GogetaFS DBG: gc_commit_same_block old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
         return -EAGAIN;
+    }
+
+    if (gogeta_dbg_track_block(old_blkaddr) ||
+            gogeta_dbg_track_block(new_blkaddr)) {
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: gc_commit_target_start old=%u new=%u fp=%llx",
+                  old_blkaddr, new_blkaddr, fp.value);
+        dump_stack();
     }
 
     xa_lock(&meta->revmap);
@@ -476,6 +491,12 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     rev_entry->blocknr = new_blkaddr;
     rht_entry->blocknr = cpu_to_le64(new_blkaddr);
+    if (gogeta_dbg_track_block(old_blkaddr) ||
+            gogeta_dbg_track_block(new_blkaddr))
+        f2fs_warn(sbi,
+                  "GogetaFS DBG: gc_commit_target_ok old=%u new=%u fp=%llx ref=%lld",
+                  old_blkaddr, new_blkaddr, fp.value,
+                  (long long)refcount);
     f2fs_info(sbi,
               "GogetaFS DBG: gc_commit_ok old=%u new=%u fp=%llx ref=%lld",
               old_blkaddr, new_blkaddr, fp.value, (long long)refcount);

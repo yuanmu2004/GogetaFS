@@ -1022,6 +1022,13 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 		"GogetaFS DBG: gc_move_begin ino=%lu bidx=%u old=%u segno=%u off=%d nid=%u ofs_in_node=%u fp=%llx dirty=%d",
 		inode->i_ino, bidx, old_blkaddr, segno, off, dn.nid,
 		dn.ofs_in_node, fp.value, is_dirty);
+	if (old_blkaddr == 528387 || old_blkaddr == 20931) {
+		f2fs_warn(sbi,
+			"GogetaFS DBG: gc_move_target_begin ino=%lu bidx=%u old=%u segno=%u off=%d nid=%u ofs_in_node=%u fp=%llx dirty=%d",
+			inode->i_ino, bidx, old_blkaddr, segno, off, dn.nid,
+			dn.ofs_in_node, fp.value, is_dirty);
+		dump_stack();
+	}
 
 	set_page_dirty(page);
 	if (clear_page_dirty_for_io(page)) {
@@ -1038,6 +1045,12 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	f2fs_info(sbi,
 		"GogetaFS DBG: gc_move_written ino=%lu bidx=%u old=%u new=%u fp=%llx",
 		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
+	if (old_blkaddr == 528387 || old_blkaddr == 20931 ||
+			fio.new_blkaddr == 528387 || fio.new_blkaddr == 20931)
+		f2fs_warn(sbi,
+			"GogetaFS DBG: gc_move_target_written ino=%lu bidx=%u old=%u new=%u fp=%llx",
+			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
+			fp.value);
 
 	err = gogeta_gc_commit_move(sbi, old_blkaddr, fio.new_blkaddr, fp);
 	if (err) {
@@ -1056,6 +1069,12 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	f2fs_info(sbi,
 		"GogetaFS DBG: gc_move_commit_ok ino=%lu bidx=%u old=%u new=%u fp=%llx",
 		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
+	if (old_blkaddr == 528387 || old_blkaddr == 20931 ||
+			fio.new_blkaddr == 528387 || fio.new_blkaddr == 20931)
+		f2fs_warn(sbi,
+			"GogetaFS DBG: gc_move_target_commit_ok ino=%lu bidx=%u old=%u new=%u fp=%llx",
+			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
+			fp.value);
 
 	f2fs_update_iostat(sbi, FS_GC_DATA_IO, F2FS_BLKSIZE);
 
