@@ -90,11 +90,12 @@ rg -n -- "-device nvme|-device femu|nossd|GOGETA_GUEST_MOUNT_OPTS" host/run_femu
 cd /home/sean/GogetaFS-DevTests
 bash tests/no_stock_fsck.sh
 bash tests/gc_refcount_sit_static.sh
+bash tests/gc_confirmed_static.sh
 ```
 
 预期：
 
-- 两条命令退出码均为 0
+- 三条命令退出码均为 0
 - 不应依赖 stock `fsck` 作为正确性 oracle
 
 ## 启动 VM 并等待 SSH
@@ -182,6 +183,14 @@ tail -n 120 "$run_dir/dmesg.txt"
 cd /home/sean/GogetaFS-DevTests
 bash host/run_suite.sh gc > results/gc.host.log 2>&1
 ```
+
+运行结束后应确认 host 日志中出现：
+
+```bash
+rg -n "confirmed GC happened|before:|after:" results/gc.host.log
+```
+
+只有出现 `confirmed GC happened` 且 `after` 中的 `gc_calls`、`moved_blocks`、segments 或 blocks 相比 `before` 增长，才能称为“确认触发 GC”的测例。
 
 Replay + GC：
 
@@ -297,6 +306,7 @@ Failed to pin the memory backend to the host DRAM
 - 静态检查通过：
   - `bash tests/no_stock_fsck.sh`
   - `bash tests/gc_refcount_sit_static.sh`
+  - `bash tests/gc_confirmed_static.sh`
 - guest 内 `unit_ext` 通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-192536-unit_ext`
   - 5 个 case 全部 PASS
   - 每个 case 后的 `check_dmesg.sh`、`check_mount_rw.sh`、`check_gogeta_debugfs.sh` 全部 PASS
@@ -307,5 +317,12 @@ Failed to pin the memory backend to the host DRAM
   - 每个 case 后的三个默认 invariant 全部 PASS
   - mount 结果包含 `mode=lfs`
   - dmesg 未匹配到 refcount/SIT/revmap/BUG/ERROR 相关异常
+- guest 内 `gc` 通过，结果目录：`/home/sean/GogetaFS-DevTests/results/20260614-204750-gc`
+  - `001_dense_gc_singleton.sh` PASS，并确认 GC 发生：`gc_calls 0 -> 2`，`moved_blocks 0 -> 266`
+  - `002_dense_gc_shared.sh` PASS，并确认 GC 发生：`gc_calls 0 -> 2`，`moved_blocks 0 -> 99`
+  - 每个 case 后的三个默认 invariant 全部 PASS
+  - mount 结果包含 `mode=lfs`
+  - dmesg 未匹配到 refcount/SIT/revmap/BUG/ERROR 相关异常
+- `replay_gc` 的确认逻辑已接入，但当前 DevTests 目录没有可执行的 `tools/replay`，真实 replay+GC 仍需先补齐 replay 工具
 
 guest 内完整 `unit_ext`、`gc`、`replay_gc` 的最新结果应以每轮测试生成的 `results/*` 目录为准。
