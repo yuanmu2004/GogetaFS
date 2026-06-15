@@ -234,12 +234,17 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
 
     existing_rht = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
     if (existing_rht) {
-        f2fs_warn(sbi,
-                  "GogetaFS rebuild: fp %llx maps to multiple blocks %llu/%u",
-                  fp.value,
-                  (unsigned long long)le64_to_cpu(existing_rht->blocknr),
-                  blocknr);
-        return -EFSCORRUPTED;
+        /*
+         * Runtime metadata tracks one canonical physical block per
+         * fingerprint.  Older writes can leave another physical copy with the
+         * same fingerprint in node entries, so rebuild must not count that copy
+         * as another owner of the canonical block.
+         */
+        f2fs_info(sbi,
+                  "GogetaFS rebuild: skip non-canonical fp %llx block %u canonical %llu",
+                  fp.value, blocknr,
+                  (unsigned long long)le64_to_cpu(existing_rht->blocknr));
+        return 0;
     }
 
     rht_entry = rht_entry_alloc(meta);
