@@ -358,6 +358,49 @@ static int gogeta_raw_inline_xattr_addrs(struct f2fs_inode *raw_inode)
     return DEFAULT_INLINE_XATTR_ADDRS;
 }
 
+static int gogeta_rebuild_cache_inode_mode(struct xarray *inode_modes,
+                                           nid_t ino, umode_t mode)
+{
+    void *old;
+
+    old = xa_store(inode_modes, ino,
+                   xa_mk_value((unsigned long)mode + 1), GFP_NOFS);
+    if (xa_is_err(old))
+        return xa_err(old);
+    return 0;
+}
+
+static int gogeta_rebuild_get_inode_mode(struct f2fs_sb_info *sbi,
+                                         struct xarray *inode_modes,
+                                         nid_t ino, umode_t *mode)
+{
+    struct page *inode_page;
+    struct f2fs_node *raw_node;
+    void *slot;
+    int ret;
+
+    slot = xa_load(inode_modes, ino);
+    if (slot) {
+        *mode = (umode_t)(xa_to_value(slot) - 1);
+        return 0;
+    }
+
+    inode_page = f2fs_get_node_page(sbi, ino);
+    if (IS_ERR(inode_page))
+        return PTR_ERR(inode_page);
+
+    raw_node = F2FS_NODE(inode_page);
+    if (!RAW_IS_INODE(raw_node)) {
+        f2fs_put_page(inode_page, 1);
+        return -EFSCORRUPTED;
+    }
+
+    *mode = le16_to_cpu(raw_node->i.i_mode);
+    ret = gogeta_rebuild_cache_inode_mode(inode_modes, ino, *mode);
+    f2fs_put_page(inode_page, 1);
+    return ret;
+}
+
 static int gogeta_calc_block_fp(struct f2fs_sb_info *sbi, block_t blocknr,
                                 struct gogeta_fp *fp, unsigned long *f_ofs)
 {
@@ -373,12 +416,14 @@ static int gogeta_calc_block_fp(struct f2fs_sb_info *sbi, block_t blocknr,
 }
 
 static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
-                                    struct page *node_page)
+                                    struct page *node_page,
+                                    struct xarray *inode_modes)
 {
     struct f2fs_node *raw_node = F2FS_NODE(node_page);
     struct f2fs_entry *addr_array = blkaddr_in_node(raw_node);
     bool is_inode = RAW_IS_INODE(raw_node);
     unsigned int nofs = ofs_of_node(node_page);
+    umode_t mode;
     int base = is_inode ? offset_in_addr(&raw_node->i) : 0;
     int end = is_inode ? DEF_ADDRS_PER_INODE -
               gogeta_raw_inline_xattr_addrs(&raw_node->i) :
@@ -388,12 +433,21 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
 
     if (!gogeta_rebuild_is_direct_node(nofs))
         return 0;
-    if (!is_inode)
-        return 0;
-    if (is_inode && (raw_node->i.i_inline &
-        (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY)))
-        return 0;
-    if (!S_ISREG(le16_to_cpu(raw_node->i.i_mode)))
+    if (is_inode) {
+        mode = le16_to_cpu(raw_node->i.i_mode);
+        ret = gogeta_rebuild_cache_inode_mode(inode_modes,
+                                              nid_of_node(node_page), mode);
+        if (ret)
+            return ret;
+        if (raw_node->i.i_inline & (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY))
+            return 0;
+    } else {
+        ret = gogeta_rebuild_get_inode_mode(sbi, inode_modes,
+                                            ino_of_node(node_page), &mode);
+        if (ret)
+            return ret;
+    }
+    if (!S_ISREG(mode))
         return 0;
 
     if (base > end)
@@ -429,9 +483,12 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
 int gogeta_rebuild_meta(struct f2fs_sb_info *sbi)
 {
     struct f2fs_nm_info *nm_i = NM_I(sbi);
+    struct xarray inode_modes;
     nid_t nid;
     unsigned long restored = 0;
     int ret;
+
+    xa_init(&inode_modes);
 
     for (nid = F2FS_ROOT_INO(sbi); nid < nm_i->max_nid; nid++) {
         struct node_info ni;
@@ -451,14 +508,17 @@ int gogeta_rebuild_meta(struct f2fs_sb_info *sbi)
             return ret;
         }
 
-        ret = gogeta_rebuild_node_page(sbi, page);
+        ret = gogeta_rebuild_node_page(sbi, page, &inode_modes);
         f2fs_put_page(page, 1);
-        if (ret)
+        if (ret) {
+            xa_destroy(&inode_modes);
             return ret;
+        }
         restored++;
         cond_resched();
     }
 
+    xa_destroy(&inode_modes);
     f2fs_info(sbi, "GogetaFS rebuild: scanned %lu node pages", restored);
     return 0;
 }
