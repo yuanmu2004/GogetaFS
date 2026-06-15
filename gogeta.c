@@ -377,7 +377,6 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
 {
     struct f2fs_node *raw_node = F2FS_NODE(node_page);
     struct f2fs_entry *addr_array = blkaddr_in_node(raw_node);
-    struct inode *inode;
     bool is_inode = RAW_IS_INODE(raw_node);
     unsigned int nofs = ofs_of_node(node_page);
     int base = is_inode ? offset_in_addr(&raw_node->i) : 0;
@@ -389,20 +388,13 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
 
     if (!gogeta_rebuild_is_direct_node(nofs))
         return 0;
+    if (!is_inode)
+        return 0;
     if (is_inode && (raw_node->i.i_inline &
         (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY)))
         return 0;
-
-    inode = f2fs_iget(sbi->sb, ino_of_node(node_page));
-    if (IS_ERR(inode)) {
-        ret = PTR_ERR(inode);
-        return ret == -ENOENT ? 0 : ret;
-    }
-    if (!S_ISREG(inode->i_mode)) {
-        iput(inode);
+    if (!S_ISREG(le16_to_cpu(raw_node->i.i_mode)))
         return 0;
-    }
-    iput(inode);
 
     if (base > end)
         return -EFSCORRUPTED;
