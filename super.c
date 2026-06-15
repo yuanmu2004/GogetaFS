@@ -3473,7 +3473,9 @@ try_onemore:
 	}
 	mutex_init(&sbi->flush_lock);
 
-	gogeta_meta_init(&sbi->gogeta_meta, sb);
+	err = gogeta_meta_init(&sbi->gogeta_meta, sb);
+	if (err)
+		goto free_devices;
 
 	f2fs_init_extent_cache_info(sbi);
 
@@ -3613,6 +3615,12 @@ try_onemore:
 reset_checkpoint:
 	/* f2fs_recover_fsync_data() cleared this already */
 	clear_sbi_flag(sbi, SBI_POR_DOING);
+
+	err = gogeta_rebuild_meta(sbi);
+	if (err) {
+		f2fs_err(sbi, "Failed to rebuild Gogeta metadata, err=%d", err);
+		goto free_meta;
+	}
 
 	if (test_opt(sbi, DISABLE_CHECKPOINT)) {
 		err = f2fs_disable_checkpoint(sbi);

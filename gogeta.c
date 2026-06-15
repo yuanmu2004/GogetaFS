@@ -199,6 +199,211 @@ int gogeta_meta_init(struct gogeta_meta *meta, struct super_block *sb)
     return 0;
 }
 
+static bool gogeta_rebuild_entry_empty(block_t blocknr, struct gogeta_fp fp)
+{
+    return blocknr == NULL_ADDR || blocknr == NEW_ADDR || fp.value == 0;
+}
+
+static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
+                                       block_t blocknr, struct gogeta_fp fp)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_rht_entry *rht_entry, *existing_rht;
+    struct gogeta_revmap_entry *rev_entry, *old_rev;
+    void *old_slot;
+    int ret;
+
+    rht_entry = xatable_load(&meta->map_blocknr_to_pentry, blocknr);
+    if (rht_entry) {
+        if (rht_entry->fp.value != fp.value) {
+            f2fs_warn(sbi,
+                      "GogetaFS rebuild: block %u has conflicting fp %llx/%llx",
+                      blocknr, rht_entry->fp.value, fp.value);
+            return -EFSCORRUPTED;
+        }
+        atomic64_add_return(1, &rht_entry->refcount);
+        return 0;
+    }
+
+    existing_rht = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
+    if (existing_rht) {
+        f2fs_warn(sbi,
+                  "GogetaFS rebuild: fp %llx maps to multiple blocks %llu/%u",
+                  fp.value,
+                  (unsigned long long)le64_to_cpu(existing_rht->blocknr),
+                  blocknr);
+        return -EFSCORRUPTED;
+    }
+
+    rht_entry = rht_entry_alloc(meta);
+    if (!rht_entry)
+        return -ENOMEM;
+
+    rev_entry = revmap_entry_alloc(meta);
+    if (!rev_entry) {
+        gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+        return -ENOMEM;
+    }
+
+    gogeta_init_entry(rht_entry, fp, blocknr);
+    rev_entry->blocknr = blocknr;
+    rev_entry->fp = fp;
+
+    old_slot = xatable_cmpxchg(&meta->map_blocknr_to_pentry, blocknr, NULL,
+                               rht_entry, GFP_NOFS);
+    if (xa_is_err(old_slot)) {
+        ret = xa_err(old_slot);
+        goto free_entries;
+    }
+    if (old_slot) {
+        gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+        rht_entry = old_slot;
+        gogeta_revmap_entry_free(meta, rev_entry);
+        if (rht_entry->fp.value != fp.value)
+            return -EFSCORRUPTED;
+        atomic64_add_return(1, &rht_entry->refcount);
+        return 0;
+    }
+
+    old_rev = xa_store(&meta->revmap, blocknr, rev_entry, GFP_NOFS);
+    if (xa_is_err(old_rev)) {
+        ret = xa_err(old_rev);
+        xatable_erase(&meta->map_blocknr_to_pentry, blocknr);
+        goto free_entries;
+    }
+    if (old_rev) {
+        xa_store(&meta->revmap, blocknr, old_rev, GFP_NOFS);
+        xatable_erase(&meta->map_blocknr_to_pentry, blocknr);
+        ret = -EEXIST;
+        goto free_entries;
+    }
+
+    ret = rhashtable_lookup_insert_key(&meta->rht, &fp, &rht_entry->node,
+                                       gogeta_rht_params);
+    if (ret) {
+        xa_erase(&meta->revmap, blocknr);
+        xatable_erase(&meta->map_blocknr_to_pentry, blocknr);
+        goto free_entries;
+    }
+
+    atomic64_add_return(1, &rht_entry->refcount);
+    return 0;
+
+free_entries:
+    gogeta_revmap_entry_free(meta, rev_entry);
+    gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+    return ret;
+}
+
+static bool gogeta_rebuild_is_direct_node(unsigned int nofs)
+{
+    unsigned int ind1_parent = 3;
+    unsigned int ind2_parent = 4 + NIDS_PER_BLOCK;
+    unsigned int dind_parent = 5 + 2 * NIDS_PER_BLOCK;
+    unsigned int dind_indirect_base = dind_parent + 1;
+
+    if (nofs == 0)
+        return true;
+    if (nofs == ind1_parent || nofs == ind2_parent ||
+        nofs == dind_parent)
+        return false;
+    if (nofs >= dind_indirect_base &&
+        (nofs - dind_indirect_base) % (NIDS_PER_BLOCK + 1) == 0)
+        return false;
+    return true;
+}
+
+static int gogeta_raw_inline_xattr_addrs(struct f2fs_inode *raw_inode)
+{
+    if (!(raw_inode->i_inline & F2FS_INLINE_XATTR))
+        return 0;
+    if (raw_inode->i_inline & F2FS_EXTRA_ATTR)
+        return le16_to_cpu(raw_inode->i_inline_xattr_size);
+    return DEFAULT_INLINE_XATTR_ADDRS;
+}
+
+static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
+                                    struct page *node_page)
+{
+    struct f2fs_node *raw_node = F2FS_NODE(node_page);
+    struct f2fs_entry *addr_array = blkaddr_in_node(raw_node);
+    bool is_inode = RAW_IS_INODE(raw_node);
+    unsigned int nofs = ofs_of_node(node_page);
+    int base = is_inode ? offset_in_addr(&raw_node->i) : 0;
+    int end = is_inode ? DEF_ADDRS_PER_INODE -
+              gogeta_raw_inline_xattr_addrs(&raw_node->i) :
+              DEF_ADDRS_PER_BLOCK;
+    int i;
+    int ret;
+
+    if (!gogeta_rebuild_is_direct_node(nofs))
+        return 0;
+    if (is_inode && (raw_node->i.i_inline &
+        (F2FS_INLINE_DATA | F2FS_INLINE_DENTRY)))
+        return 0;
+
+    if (base > end)
+        return -EFSCORRUPTED;
+
+    for (i = base; i < end; i++) {
+        block_t blocknr = le32_to_cpu(addr_array[i].blocknr);
+        struct gogeta_fp fp = addr_array[i].fp;
+
+        if (gogeta_rebuild_entry_empty(blocknr, fp))
+            continue;
+        if (!__is_valid_data_blkaddr(blocknr) ||
+            !f2fs_is_valid_blkaddr(sbi, blocknr, DATA_GENERIC_ENHANCE)) {
+            f2fs_warn(sbi,
+                      "GogetaFS rebuild: invalid data block nid=%u off=%d block=%u fp=%llx",
+                      nid_of_node(node_page), i - base, blocknr, fp.value);
+            return -EFSCORRUPTED;
+        }
+
+        ret = gogeta_rebuild_upsert_block(sbi, blocknr, fp);
+        if (ret)
+            return ret;
+    }
+
+    return 0;
+}
+
+int gogeta_rebuild_meta(struct f2fs_sb_info *sbi)
+{
+    struct f2fs_nm_info *nm_i = NM_I(sbi);
+    nid_t nid;
+    unsigned long restored = 0;
+    int ret;
+
+    for (nid = F2FS_ROOT_INO(sbi); nid < nm_i->max_nid; nid++) {
+        struct node_info ni;
+        struct page *page;
+
+        ret = f2fs_get_node_info(sbi, nid, &ni);
+        if (ret)
+            return ret;
+        if (ni.blk_addr == NULL_ADDR || ni.blk_addr == NEW_ADDR)
+            continue;
+
+        page = f2fs_get_node_page(sbi, nid);
+        if (IS_ERR(page)) {
+            ret = PTR_ERR(page);
+            if (ret == -ENOENT)
+                continue;
+            return ret;
+        }
+
+        ret = gogeta_rebuild_node_page(sbi, page);
+        f2fs_put_page(page, 1);
+        if (ret)
+            return ret;
+        restored++;
+        cond_resched();
+    }
+
+    f2fs_info(sbi, "GogetaFS rebuild: scanned %lu node pages", restored);
+    return 0;
+}
+
 // Free everything except entry_allocator
 void gogeta_meta_free(struct gogeta_meta *meta)
 {

@@ -3301,6 +3301,7 @@ void f2fs_clear_page_cache_dirty_tag(struct page *page);
 
 int gogeta_meta_init(struct gogeta_meta *meta, struct super_block *sb);
 void gogeta_meta_free(struct gogeta_meta *meta);
+int gogeta_rebuild_meta(struct f2fs_sb_info *sbi);
 
 bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr);
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr);
