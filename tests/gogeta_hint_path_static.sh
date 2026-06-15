@@ -20,3 +20,8 @@ if ! grep -q 'fio->duplicated = true;' <<<"$hint_match_block"; then
   echo "hint match path must mark the write as duplicated" >&2
   exit 1
 fi
+
+if ! grep -q 'dn->fp = speculative_pentry->fp;' <<<"$hint_match_block"; then
+  echo "hint match path must preserve the matched fingerprint in the node entry" >&2
+  exit 1
+fi

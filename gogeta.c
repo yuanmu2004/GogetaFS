@@ -943,6 +943,7 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
     fio->last_accessed = speculative_pentry;
     fio->new_blkaddr = speculative_blocknr;
     fio->duplicated = true;
+    dn->fp = speculative_pentry->fp;
     if (gogeta_dbg_track_entry(speculative_pentry))
         f2fs_warn(sbi,
                   "GogetaFS DBG: hint_match ino=%lu index=%lu fp=%llx blocknr=%lu ref=%lld fio_new=%u",
