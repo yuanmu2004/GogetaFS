@@ -16,6 +16,7 @@
 #include "f2fs.h"
 #include "fingerprint.h"
 #include "gogeta.h"
+#include "node.h"
 #include "segment.h"
 
 #define TRUST_DEGREE_BITS           3
@@ -143,7 +144,6 @@ static void gogeta_defer_rht_entry_free(struct gogeta_meta *meta,
 int gogeta_meta_alloc(struct gogeta_meta *meta,
                       struct super_block *sb, size_t nelem_hint)
 {
-    struct f2fs_sb_info *sbi = F2FS_SB(sb);
     int ret;
 
     meta->sb = sb;
@@ -187,7 +187,6 @@ err_out1:
 
 int gogeta_meta_init(struct gogeta_meta *meta, struct super_block *sb)
 {
-    struct f2fs_sb_info *sbi = F2FS_SB(sb);
     int ret;
 
     ret = gogeta_meta_alloc(meta, sb, 0);
@@ -197,6 +196,14 @@ int gogeta_meta_init(struct gogeta_meta *meta, struct super_block *sb)
     gogeta_init_hint_stream(sb);
 
     return 0;
+}
+
+void gogeta_init_entry(struct gogeta_rht_entry *pentry, struct gogeta_fp fp, unsigned long blocknr)
+{
+    pentry->fp = fp;
+    pentry->blocknr = cpu_to_le64(blocknr);
+    atomic64_set(&pentry->next_hint,
+                 cpu_to_le64(HINT_TRUST_DEGREE_THRESHOLD));
 }
 
 static bool gogeta_rebuild_entry_empty(block_t blocknr, struct gogeta_fp fp)
@@ -407,8 +414,6 @@ int gogeta_rebuild_meta(struct f2fs_sb_info *sbi)
 // Free everything except entry_allocator
 void gogeta_meta_free(struct gogeta_meta *meta)
 {
-    struct gogeta_revmap_entry *revmap_entry;
-
     rhashtable_free_and_destroy(&meta->rht,
                                 gogeta_rht_and_rev_entry_free, meta);
     kmem_cache_destroy(meta->rht_entry_cache);
@@ -416,14 +421,6 @@ void gogeta_meta_free(struct gogeta_meta *meta)
 
     xa_destroy(&meta->revmap);
     xatable_destroy(&meta->map_blocknr_to_pentry);
-}
-
-void gogeta_init_entry(struct gogeta_rht_entry *pentry, struct gogeta_fp fp, unsigned long blocknr)
-{
-    pentry->fp = fp;
-    pentry->blocknr = cpu_to_le64(blocknr);
-    atomic64_set(&pentry->next_hint,
-                 cpu_to_le64(HINT_TRUST_DEGREE_THRESHOLD));
 }
 
 bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr)
