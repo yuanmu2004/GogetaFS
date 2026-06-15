@@ -261,10 +261,10 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
 
     existing_rht = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
     if (existing_rht) {
-        f2fs_info(sbi,
-                  "GogetaFS rebuild: skip non-canonical fp %llx block %u canonical %llu",
-                  fp.value, blocknr,
-                  (unsigned long long)le64_to_cpu(existing_rht->blocknr));
+        gogeta_dbg(sbi,
+                   "GogetaFS rebuild: skip non-canonical fp %llx block %u canonical %llu",
+                   fp.value, blocknr,
+                   (unsigned long long)le64_to_cpu(existing_rht->blocknr));
         return 0;
     }
 
@@ -519,7 +519,7 @@ int gogeta_rebuild_meta(struct f2fs_sb_info *sbi)
     }
 
     xa_destroy(&inode_modes);
-    f2fs_info(sbi, "GogetaFS rebuild: scanned %lu node pages", restored);
+    gogeta_dbg(sbi, "GogetaFS rebuild: scanned %lu node pages", restored);
     return 0;
 }
 
