@@ -1,6 +1,8 @@
 #ifndef __GOGETA_H
 #define __GOGETA_H
 
+#include <linux/rhashtable.h>
+
 #include "fingerprint.h"
 
 // FP to PBN mapping
@@ -24,5 +26,7 @@ struct gogeta_revmap_entry {
 	__le64 blocknr;
 	struct gogeta_fp fp;
 };
+
+extern const struct rhashtable_params gogeta_rht_params;
 
 #endif

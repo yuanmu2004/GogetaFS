@@ -1118,6 +1118,7 @@ static void f2fs_put_super(struct super_block *sb)
 	
 	f2fs_info(sbi, "Unmounting file system");
 	
+	gogeta_debugfs_unregister(sbi);
 	gogeta_meta_free(&sbi->gogeta_meta);
 
 	/* unregister procfs/sysfs entries in advance to avoid race case */
@@ -3546,7 +3547,13 @@ try_onemore:
 	if (err)
 		goto free_root_inode;
 	
-	gogeta_meta_init(&sbi->gogeta_meta, sb);
+	err = gogeta_meta_init(&sbi->gogeta_meta, sb);
+	if (err)
+		goto free_sysfs;
+
+	err = gogeta_debugfs_register(sbi);
+	if (err)
+		goto free_gogeta_meta;
 	
 #ifdef CONFIG_QUOTA
 	/* Enable quota usage during mount */
@@ -3609,6 +3616,12 @@ reset_checkpoint:
 	/* f2fs_recover_fsync_data() cleared this already */
 	clear_sbi_flag(sbi, SBI_POR_DOING);
 
+	err = gogeta_rebuild_meta(sbi);
+	if (err) {
+		f2fs_err(sbi, "Failed to rebuild Gogeta metadata, err=%d", err);
+		goto free_meta;
+	}
+
 	if (test_opt(sbi, DISABLE_CHECKPOINT)) {
 		err = f2fs_disable_checkpoint(sbi);
 		if (err)
@@ -3653,6 +3666,7 @@ sync_free_meta:
 	retry_cnt = 0;
 
 free_meta:
+	gogeta_debugfs_unregister(sbi);
 #ifdef CONFIG_QUOTA
 	f2fs_truncate_quota_inode_pages(sb);
 	if (f2fs_sb_has_quota_ino(sbi) && !f2fs_readonly(sb))
@@ -3667,6 +3681,9 @@ free_meta:
 	truncate_inode_pages_final(META_MAPPING(sbi));
 	/* evict some inodes being cached by GC */
 	evict_inodes(sb);
+free_gogeta_meta:
+	gogeta_meta_free(&sbi->gogeta_meta);
+free_sysfs:
 	f2fs_unregister_sysfs(sbi);
 free_root_inode:
 	dput(sb->s_root);
@@ -3813,9 +3830,10 @@ static int __init init_f2fs_fs(void)
 	err = register_shrinker(&f2fs_shrinker_info);
 	if (err)
 		goto free_sysfs;
+	gogeta_debugfs_init();
 	err = register_filesystem(&f2fs_fs_type);
 	if (err)
-		goto free_shrinker;
+		goto free_gogeta_debugfs;
 	f2fs_create_root_stats();
 	err = f2fs_init_post_read_processing();
 	if (err)
@@ -3825,7 +3843,8 @@ static int __init init_f2fs_fs(void)
 free_root_stats:
 	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
-free_shrinker:
+free_gogeta_debugfs:
+	gogeta_debugfs_exit();
 	unregister_shrinker(&f2fs_shrinker_info);
 free_sysfs:
 	f2fs_exit_sysfs();
@@ -3846,6 +3865,7 @@ fail:
 static void __exit exit_f2fs_fs(void)
 {
 	f2fs_destroy_post_read_processing();
+	gogeta_debugfs_exit();
 	f2fs_destroy_root_stats();
 	unregister_filesystem(&f2fs_fs_type);
 	unregister_shrinker(&f2fs_shrinker_info);
@@ -3865,4 +3885,3 @@ MODULE_AUTHOR("Samsung Electronics's Praesto Team");
 MODULE_DESCRIPTION("Flash Friendly File System");
 MODULE_LICENSE("GPL");
 MODULE_SOFTDEP("pre: crc32");
-
