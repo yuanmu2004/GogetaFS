@@ -322,6 +322,17 @@ LightDedup 的 `struct gogeta_meta` 包含：
 
 ## 7. Gogeta 问题在 LightDedup 中的对照
 
+本节的对照口径需要特别说明：LightDedup 不应直接和已经补齐
+refcount decrement、GC 专用路径、runtime rebuild/debugfs invariant 的当前
+GogetaFS main 进行“完成度”比较。更合理的比较对象，是 GogetaFS 更早期的
+main 状态：当时同样还没有实现完整 refcount 增减、没有专门处理 GC，也没有
+runtime metadata rebuild。
+
+因此，下文提到 LightDedup 中缺少某些路径，并不是说这些问题只属于
+LightDedup；它们更像是去重文件系统从“只做写入去重”演进到“完整生命周期
+元数据一致性”时必然要补的工程阶段。LightDedup 的价值在于提供另一套不同的
+元数据组织方式，而不是作为当前 GogetaFS 实现细节的直接镜像。
+
 ### 7.1 remount rebuild 问题
 
 当前 GogetaFS 遇到的问题：
@@ -341,7 +352,9 @@ LightDedup 中的情况：
 
 LightDedup 的 remount 问题不是“照搬 Gogeta rebuild”即可解决。它需要先
 明确 fp store 的生命周期、挂载顺序、一致性和恢复策略。否则 remount 后
-runtime RHT/revmap 与 fp store 是否一致无法直接验证。
+runtime RHT/revmap 与 fp store 是否一致无法直接验证。这个问题也对应
+GogetaFS 早期 main 的状态：早期 main 没有 rebuild，因此重新挂载后 runtime
+metadata 的恢复语义也没有被系统性定义。
 
 ### 7.2 非 canonical block 问题
 
@@ -408,9 +421,12 @@ LightDedup 中的情况：
 
 结论：
 
-LightDedup 避开了一部分“错误 decrement 导致 refcount/SIT 双重不一致”的
-问题，但代价是 refcount 可能泄漏或长期偏大。这不是当前 GogetaFS 的
-同一类问题，而是另一种一致性风险。
+LightDedup 和早期 GogetaFS main 一样，更接近“只完成增量建表/命中增加”的
+阶段，还没有进入完整生命周期的 decrement 设计。它因此不会暴露当前
+GogetaFS 后来遇到的某些“错误 decrement 导致 refcount/SIT 双重不一致”
+问题，但这不是因为设计已经解决了 decrement，而是因为 decrement 语义尚未
+完整落地。对应风险会表现为 refcount 可能泄漏、长期偏大，或 fp store 中
+的引用关系逐渐偏离真实文件生命周期。
 
 ### 7.5 fp store 更新问题
 
@@ -448,9 +464,10 @@ LightDedup 的 GC 风险和当前 GogetaFS 不完全相同：
 
 - 当前 GogetaFS 的风险主要是 GC 被误当成用户重写，导致 refcount/SIT
   增减时机错误。
-- LightDedup 因为缺少系统性 decrement，较不容易表现为“错误释放”，但更
-  容易表现为 fp store/refcount 膨胀、runtime revmap 陈旧、fp->p 指向旧
-  PBA 或和 node blocknr 不一致。
+- LightDedup 和早期 GogetaFS main 一样，还没有把 GC 搬迁纳入去重元数据
+  生命周期管理。它较不容易表现为“错误释放”，但更容易表现为 fp store/
+  refcount 膨胀、runtime revmap 陈旧、fp->p 指向旧 PBA 或和 node blocknr
+  不一致。
 
 ### 7.7 debugfs invariant
 
@@ -504,12 +521,14 @@ LightDedup 中没有看到等价的 Gogeta invariant endpoint。
 8. 写 GC 测试：触发 GC 后检查 node blocknr、fp store blocknr、runtime
    revmap 和真实数据 hash 是否仍然一致。
 
-LightDedup 的核心风险不是“当前 GogetaFS 的 bug 在另一个分支重复出现”，而是：
+LightDedup 的核心风险不是“当前 GogetaFS 的 bug 在另一个分支重复出现”，也
+不是“LightDedup 天然比当前 GogetaFS 更差”。更准确地说，它停留在与
+GogetaFS 早期 main 类似的工程阶段，但采用了不同的元数据组织方式：
 
 - 它没有在 node entry 中持久化 fp。
 - 它依赖外部 fp store。
-- 它缺少清晰的 rebuild/invariant 路径。
-- 它的 refcount decrement 和 GC 元数据同步看起来不完整。
+- 它尚未补齐清晰的 rebuild/invariant 路径。
+- 它尚未补齐完整的 refcount decrement 和 GC 元数据同步。
 
 因此，对 LightDedup 的比较应以“不同元数据设计下的一致性模型”为主，而不是
 以当前 GogetaFS 的实现路径为模板。
