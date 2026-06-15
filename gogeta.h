@@ -26,6 +26,29 @@ struct gogeta_revmap_entry {
 	struct gogeta_fp fp;
 };
 
+#ifdef GOGETA_DEBUG_TRACE
+#define gogeta_dbg_track_block(blkaddr) \
+	((blkaddr) == 528387 || (blkaddr) == 20931)
+#define gogeta_dbg_track_fp(fp) \
+	((fp).value == 0x1ccd96e66c724bcfULL || \
+	 (fp).value == 0xba37060990eb4b60ULL)
+#define gogeta_dbg_track_entry(entry) \
+	((entry) && (gogeta_dbg_track_fp((entry)->fp) || \
+		     gogeta_dbg_track_block(le64_to_cpu((entry)->blocknr))))
+#define gogeta_dbg_warn(sbi, fmt, ...) \
+	f2fs_warn(sbi, fmt, ##__VA_ARGS__)
+#define gogeta_dbg_info(sbi, fmt, ...) \
+	f2fs_info(sbi, fmt, ##__VA_ARGS__)
+#define gogeta_dbg_stack() dump_stack()
+#else
+#define gogeta_dbg_track_block(blkaddr) false
+#define gogeta_dbg_track_fp(fp) false
+#define gogeta_dbg_track_entry(entry) false
+#define gogeta_dbg_warn(sbi, fmt, ...) do { } while (0)
+#define gogeta_dbg_info(sbi, fmt, ...) do { } while (0)
+#define gogeta_dbg_stack() do { } while (0)
+#endif
+
 extern const struct rhashtable_params gogeta_rht_params;
 
 #endif

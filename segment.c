@@ -2127,7 +2127,9 @@ static void update_sit_entry(struct f2fs_sb_info *sbi, block_t blkaddr, int del)
 	long int new_vblocks;
 	unsigned short old_vblocks;
 	bool exist;
+#ifdef GOGETA_DEBUG_TRACE
 	bool gogeta_dbg_track_addr;
+#endif
 #ifdef CONFIG_F2FS_CHECK_FS
 	bool mir_exist;
 #endif
@@ -2138,7 +2140,9 @@ static void update_sit_entry(struct f2fs_sb_info *sbi, block_t blkaddr, int del)
 	old_vblocks = se->valid_blocks;
 	new_vblocks = se->valid_blocks + del;
 	offset = GET_BLKOFF_FROM_SEG0(sbi, blkaddr);
+#ifdef GOGETA_DEBUG_TRACE
 	gogeta_dbg_track_addr = blkaddr == 528387 || blkaddr == 20931;
+#endif
 
 	f2fs_bug_on(sbi, (new_vblocks >> (sizeof(unsigned short) << 3) ||
 				(new_vblocks > sbi->blocks_per_seg)));
@@ -2151,13 +2155,15 @@ static void update_sit_entry(struct f2fs_sb_info *sbi, block_t blkaddr, int del)
 	/* Update valid block bitmap */
 	if (del > 0) {
 		exist = f2fs_test_and_set_bit(offset, se->cur_valid_map);
+#ifdef GOGETA_DEBUG_TRACE
 		if (gogeta_dbg_track_addr) {
-			f2fs_warn(sbi,
+			gogeta_dbg_warn(sbi,
 				"GogetaFS DBG: sit_set blkaddr=%u segno=%u off=%u old_bit=%d old_vblocks=%u new_vblocks=%ld",
 				blkaddr, segno, offset, exist, old_vblocks,
 				new_vblocks);
-			dump_stack();
+			gogeta_dbg_stack();
 		}
+#endif
 #ifdef CONFIG_F2FS_CHECK_FS
 		mir_exist = f2fs_test_and_set_bit(offset,
 						se->cur_valid_map_mir);
@@ -2188,13 +2194,15 @@ static void update_sit_entry(struct f2fs_sb_info *sbi, block_t blkaddr, int del)
 		}
 	} else {
 		exist = f2fs_test_and_clear_bit(offset, se->cur_valid_map);
+#ifdef GOGETA_DEBUG_TRACE
 		if (gogeta_dbg_track_addr) {
-			f2fs_warn(sbi,
+			gogeta_dbg_warn(sbi,
 				"GogetaFS DBG: sit_clear blkaddr=%u segno=%u off=%u old_bit=%d old_vblocks=%u new_vblocks=%ld",
 				blkaddr, segno, offset, exist, old_vblocks,
 				new_vblocks);
-			dump_stack();
+			gogeta_dbg_stack();
 		}
+#endif
 #ifdef CONFIG_F2FS_CHECK_FS
 		mir_exist = f2fs_test_and_clear_bit(offset,
 						se->cur_valid_map_mir);

@@ -231,26 +231,6 @@ bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr)
     return owned;
 }
 
-static bool gogeta_dbg_track_block(block_t blkaddr)
-{
-    return blkaddr == 528387 || blkaddr == 20931;
-}
-
-static bool gogeta_dbg_track_fp(struct gogeta_fp fp)
-{
-    return fp.value == 0x1ccd96e66c724bcfULL ||
-           fp.value == 0xba37060990eb4b60ULL;
-}
-
-static bool gogeta_dbg_track_entry(struct gogeta_rht_entry *entry)
-{
-    if (!entry)
-        return false;
-
-    return gogeta_dbg_track_fp(entry->fp) ||
-           gogeta_dbg_track_block(le64_to_cpu(entry->blocknr));
-}
-
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
@@ -273,24 +253,24 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
 
     if (!rev_entry) {
         if (gogeta_dbg_track_block(blkaddr)) {
-            f2fs_warn(sbi,
+            gogeta_dbg_warn(sbi,
                       "GogetaFS DBG: put_no_revmap blkaddr=%u invalidating=1",
                       blkaddr);
-            dump_stack();
+            gogeta_dbg_stack();
         }
         f2fs_invalidate_blocks_raw(sbi, blkaddr);
         return 0;
     }
 
     if (gogeta_dbg_track_block(blkaddr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(sbi, "GogetaFS DBG: put_start blkaddr=%u fp=%llx",
+        gogeta_dbg_warn(sbi, "GogetaFS DBG: put_start blkaddr=%u fp=%llx",
                   blkaddr, fp.value);
 
     rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
     if (!rht_entry) {
         f2fs_warn(sbi, "GogetaFS: missing fp entry for block %u", blkaddr);
         if (gogeta_dbg_track_block(blkaddr) || gogeta_dbg_track_fp(fp))
-            f2fs_warn(sbi,
+            gogeta_dbg_warn(sbi,
                       "GogetaFS DBG: put_missing_rht blkaddr=%u fp=%llx",
                       blkaddr, fp.value);
         return -EFSCORRUPTED;
@@ -298,7 +278,7 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
 
     refcount = atomic64_add_return(-1, &rht_entry->refcount);
     if (gogeta_dbg_track_block(blkaddr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: put_ref_dec blkaddr=%u fp=%llx rht_block=%llu new_ref=%lld",
                   blkaddr, fp.value,
                   (unsigned long long)le64_to_cpu(rht_entry->blocknr),
@@ -317,7 +297,7 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
     rev_entry = __xa_erase(&meta->revmap, blkaddr);
     xa_unlock(&meta->revmap);
     if (gogeta_dbg_track_block(blkaddr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: put_ref_zero_erase blkaddr=%u fp=%llx erased=%px",
                   blkaddr, fp.value, rev_entry);
     if (rev_entry)
@@ -370,17 +350,17 @@ int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
         return -ENOENT;
 
     if (gogeta_dbg_track_block(old_blkaddr)) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_prepare_target old=%u fp=%llx",
                   old_blkaddr, found_fp.value);
-        dump_stack();
+        gogeta_dbg_stack();
     }
 
     rht_entry = rhashtable_lookup(&meta->rht, &found_fp, gogeta_rht_params);
     if (!rht_entry) {
         f2fs_warn(sbi, "GogetaFS GC: missing fp entry for block %u",
                   old_blkaddr);
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_prepare_missing_rht old=%u fp=%llx",
                   old_blkaddr, found_fp.value);
         return -EFSCORRUPTED;
@@ -391,7 +371,7 @@ int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
         f2fs_warn(sbi,
                   "GogetaFS GC: revmap/rht mismatch old=%u rht=%u fp=%llx",
                   old_blkaddr, rht_blkaddr, found_fp.value);
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_prepare_mismatch old=%u rht=%u fp=%llx",
                   old_blkaddr, rht_blkaddr, found_fp.value);
         return -EFSCORRUPTED;
@@ -399,14 +379,14 @@ int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     refcount = atomic64_read(&rht_entry->refcount);
     if (refcount != 1) {
-        f2fs_info(sbi,
+        gogeta_dbg_info(sbi,
                   "GogetaFS DBG: gc_prepare_skip_shared old=%u fp=%llx ref=%lld",
                   old_blkaddr, found_fp.value, (long long)refcount);
         return -EAGAIN;
     }
 
     *fp = found_fp;
-    f2fs_info(sbi,
+    gogeta_dbg_info(sbi,
               "GogetaFS DBG: gc_prepare_ok old=%u fp=%llx ref=%lld",
               old_blkaddr, found_fp.value, (long long)refcount);
     return 0;
@@ -424,7 +404,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
     s64 refcount;
 
     if (old_blkaddr == new_blkaddr) {
-        f2fs_info(sbi,
+        gogeta_dbg_info(sbi,
                   "GogetaFS DBG: gc_commit_same_block old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
         return -EAGAIN;
@@ -432,23 +412,23 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     if (gogeta_dbg_track_block(old_blkaddr) ||
             gogeta_dbg_track_block(new_blkaddr)) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_target_start old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
-        dump_stack();
+        gogeta_dbg_stack();
     }
 
     xa_lock(&meta->revmap);
     rev_entry = xa_load(&meta->revmap, old_blkaddr);
     xa_unlock(&meta->revmap);
     if (!rev_entry) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_missing_revmap old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
         return -ENOENT;
     }
     if (rev_entry->fp.value != fp.value) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_revmap_fp_mismatch old=%u new=%u expected_fp=%llx actual_fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value, rev_entry->fp.value);
         return -EFSCORRUPTED;
@@ -456,7 +436,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
     if (!rht_entry) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_missing_rht old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
         return -EFSCORRUPTED;
@@ -464,7 +444,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     rht_blkaddr = le64_to_cpu(rht_entry->blocknr);
     if (rht_blkaddr != old_blkaddr) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_rht_mismatch old=%u new=%u rht=%u fp=%llx",
                   old_blkaddr, new_blkaddr, rht_blkaddr, fp.value);
         return -EFSCORRUPTED;
@@ -472,7 +452,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     refcount = atomic64_read(&rht_entry->refcount);
     if (refcount != 1) {
-        f2fs_info(sbi,
+        gogeta_dbg_info(sbi,
                   "GogetaFS DBG: gc_commit_skip_shared old=%u new=%u fp=%llx ref=%lld",
                   old_blkaddr, new_blkaddr, fp.value, (long long)refcount);
         return -EAGAIN;
@@ -480,14 +460,14 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 
     old_slot = xa_store(&meta->revmap, new_blkaddr, rev_entry, GFP_ATOMIC);
     if (xa_is_err(old_slot)) {
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_store_new_failed old=%u new=%u fp=%llx err=%d",
                   old_blkaddr, new_blkaddr, fp.value, xa_err(old_slot));
         return xa_err(old_slot);
     }
     if (old_slot) {
         xa_store(&meta->revmap, new_blkaddr, old_slot, GFP_ATOMIC);
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_new_slot_exists old=%u new=%u fp=%llx",
                   old_blkaddr, new_blkaddr, fp.value);
         return -EEXIST;
@@ -500,7 +480,7 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
             xa_store(&meta->revmap, old_blkaddr, erased, GFP_ATOMIC);
         else
             xa_store(&meta->revmap, old_blkaddr, rev_entry, GFP_ATOMIC);
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_erase_old_mismatch old=%u new=%u fp=%llx erased=%px rev=%px",
                   old_blkaddr, new_blkaddr, fp.value, erased, rev_entry);
         return -EFSCORRUPTED;
@@ -511,11 +491,11 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
     if (gogeta_dbg_track_block(old_blkaddr) ||
             gogeta_dbg_track_block(new_blkaddr) ||
             gogeta_dbg_track_fp(fp))
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_target_ok old=%u new=%u fp=%llx ref=%lld",
                   old_blkaddr, new_blkaddr, fp.value,
                   (long long)refcount);
-    f2fs_info(sbi,
+    gogeta_dbg_info(sbi,
               "GogetaFS DBG: gc_commit_ok old=%u new=%u fp=%llx ref=%lld",
               old_blkaddr, new_blkaddr, fp.value, (long long)refcount);
     return 0;
@@ -570,7 +550,7 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     block_allocated = true;
 
     if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(fio->sbi,
+        gogeta_dbg_warn(fio->sbi,
                   "GogetaFS DBG: new_block_alloc ino=%lu index=%lu blocknr=%lu fp=%llx old=%u",
                   dn->inode->i_ino, fio->page->index, blocknr, fp.value,
                   fio->old_blkaddr);
@@ -590,16 +570,16 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
         ret = -EEXIST;
         xa_store(&meta->revmap, blocknr, old_rev_entry, GFP_ATOMIC);
         if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp)) {
-            f2fs_warn(fio->sbi,
+            gogeta_dbg_warn(fio->sbi,
                       "GogetaFS DBG: new_block_revmap_slot_exists blocknr=%lu fp=%llx old_slot=%px",
                       blocknr, fp.value, old_rev_entry);
-            dump_stack();
+            gogeta_dbg_stack();
         }
         goto fail2;
     }
 
     if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(fio->sbi,
+        gogeta_dbg_warn(fio->sbi,
                   "GogetaFS DBG: new_block_revmap_store blocknr=%lu fp=%llx rev=%px",
                   blocknr, fp.value, rev_entry);
 
@@ -610,10 +590,10 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
                "with error code %d\n",
                blocknr, fp.value, ret);
         if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp)) {
-            f2fs_warn(fio->sbi,
+            gogeta_dbg_warn(fio->sbi,
                       "GogetaFS DBG: new_block_rht_insert_fail_erase blocknr=%lu fp=%llx ret=%d rev=%px",
                       blocknr, fp.value, ret, rev_entry);
-            dump_stack();
+            gogeta_dbg_stack();
         }
         xa_erase(&meta->revmap, rev_entry->blocknr);
         goto fail2;
@@ -622,7 +602,7 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     refcount = atomic64_cmpxchg(&rht_entry->refcount, 0, 1);
     BUG_ON(refcount != 0);
     if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
-        f2fs_warn(fio->sbi,
+        gogeta_dbg_warn(fio->sbi,
                   "GogetaFS DBG: new_block_rht_insert_ok blocknr=%lu fp=%llx ref=1 rht=%px rev=%px",
                   blocknr, fp.value, rht_entry, rev_entry);
 
@@ -708,7 +688,7 @@ retry:
         old_ref = atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0);
 
         if (gogeta_dbg_track_block(blocknr))
-            f2fs_warn(sbi,
+            gogeta_dbg_warn(sbi,
                       "GogetaFS DBG: dedup_ref_inc blocknr=%lu fp=%llx old_ref=%lld new_ref=%lld ino=%lu index=%lu",
                       blocknr, fp.value, (long long)old_ref,
                       (long long)(old_ref ? old_ref + 1 : old_ref),
@@ -945,7 +925,7 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
     fio->duplicated = true;
     dn->fp = speculative_pentry->fp;
     if (gogeta_dbg_track_entry(speculative_pentry))
-        f2fs_warn(sbi,
+        gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: hint_match ino=%lu index=%lu fp=%llx blocknr=%lu ref=%lld fio_new=%u",
                   dn->inode->i_ino, fio->page->index,
                   speculative_pentry->fp.value, speculative_blocknr,
@@ -980,7 +960,7 @@ static int handle_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, atomi
 
     if (ret == 1) {
         if (gogeta_dbg_track_entry(speculative_pentry))
-            f2fs_warn(fio->sbi,
+            gogeta_dbg_warn(fio->sbi,
                       "GogetaFS DBG: hint_return_match ino=%lu index=%lu fp=%llx blocknr=%llu fio_new=%u duplicated=%d",
                       dn->inode->i_ino, fio->page->index,
                       speculative_pentry->fp.value,
