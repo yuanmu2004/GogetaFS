@@ -260,7 +260,12 @@ retry:
 			}
 
 			if (cur->old_addr == NEW_ADDR) {
-				f2fs_invalidate_blocks(sbi, dn.data_blkaddr);
+				if (S_ISREG(inode->i_mode))
+					gogeta_release_old_block(inode,
+							dn.data_blkaddr);
+				else
+					f2fs_invalidate_blocks(sbi,
+							dn.data_blkaddr);
 				f2fs_update_data_blkaddr(&dn, NEW_ADDR);
 			} else
 				f2fs_replace_block(sbi, &dn, dn.data_blkaddr,

@@ -540,7 +540,10 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 					DATA_GENERIC_ENHANCE))
 			continue;
 
-		f2fs_invalidate_blocks(sbi, blkaddr);
+		if (S_ISREG(dn->inode->i_mode))
+			gogeta_release_old_block(dn->inode, blkaddr);
+		else
+			f2fs_invalidate_blocks(sbi, blkaddr);
 		if (dn->ofs_in_node == 0 && IS_INODE(dn->node_page))
 			clear_inode_flag(dn->inode, FI_FIRST_BLOCK_WRITTEN);
 		nr_free++;
@@ -1330,7 +1333,10 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 			break;
 		}
 
-		f2fs_invalidate_blocks(sbi, dn->data_blkaddr);
+		if (S_ISREG(dn->inode->i_mode))
+			gogeta_release_old_block(dn->inode, dn->data_blkaddr);
+		else
+			f2fs_invalidate_blocks(sbi, dn->data_blkaddr);
 		dn->data_blkaddr = NEW_ADDR;
 		f2fs_set_data_blkaddr(dn);
 	}
