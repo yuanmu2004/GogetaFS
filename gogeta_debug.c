@@ -13,6 +13,7 @@
 #include <linux/xarray.h>
 
 #include "f2fs.h"
+#include "node.h"
 #include "segment.h"
 
 static struct dentry *gogeta_debugfs_root;
@@ -20,6 +21,9 @@ static struct dentry *gogeta_debugfs_root;
 struct gogeta_check_result {
 	unsigned long rht_entries;
 	unsigned long revmap_entries;
+	unsigned long owner_entries;
+	unsigned long refcount_total;
+	unsigned long owner_errors;
 	unsigned long sit_checked;
 	unsigned long errors;
 };
@@ -69,6 +73,104 @@ static void gogeta_report_error(struct seq_file *seq,
 	seq_printf(seq, "error[%lu]=%s block=%u fp=%llx\n",
 		   res->errors - 1, kind, blocknr,
 		   (unsigned long long)fp.value);
+}
+
+static void gogeta_report_owner_error(struct seq_file *seq,
+		struct gogeta_check_result *res, const char *kind,
+		block_t blocknr, struct gogeta_fp fp)
+{
+	res->owner_errors++;
+	gogeta_report_error(seq, res, kind, blocknr, fp);
+}
+
+static int gogeta_debug_raw_inline_xattr_addrs(struct f2fs_inode *raw_inode)
+{
+	if (!(raw_inode->i_inline & F2FS_INLINE_XATTR))
+		return 0;
+	if (raw_inode->i_inline & F2FS_EXTRA_ATTR)
+		return le16_to_cpu(raw_inode->i_inline_xattr_size);
+	return DEFAULT_INLINE_XATTR_ADDRS;
+}
+
+static void gogeta_check_owner(struct seq_file *seq,
+		struct f2fs_sb_info *sbi, struct gogeta_check_result *res,
+		const struct gogeta_owner_key *owner, block_t blocknr,
+		struct gogeta_fp fp)
+{
+	struct page *node_page;
+	struct f2fs_node *raw_node;
+	struct f2fs_entry *addr_array;
+	bool is_inode;
+	int base, end;
+	unsigned int index;
+
+	res->owner_entries++;
+	node_page = f2fs_get_node_page(sbi, owner->nid);
+	if (IS_ERR(node_page)) {
+		gogeta_report_owner_error(seq, res, "owner_node_missing",
+					  blocknr, fp);
+		return;
+	}
+
+	if (ino_of_node(node_page) != owner->ino)
+		gogeta_report_owner_error(seq, res, "owner_ino_mismatch",
+					  blocknr, fp);
+	if (nid_of_node(node_page) != owner->nid)
+		gogeta_report_owner_error(seq, res, "owner_nid_mismatch",
+					  blocknr, fp);
+	if (ofs_of_node(node_page) != owner->nofs)
+		gogeta_report_owner_error(seq, res, "owner_nofs_mismatch",
+					  blocknr, fp);
+
+	raw_node = F2FS_NODE(node_page);
+	addr_array = blkaddr_in_node(raw_node);
+	is_inode = RAW_IS_INODE(raw_node);
+	base = is_inode ? offset_in_addr(&raw_node->i) : 0;
+	end = is_inode ? DEF_ADDRS_PER_INODE -
+		gogeta_debug_raw_inline_xattr_addrs(&raw_node->i) :
+		DEF_ADDRS_PER_BLOCK;
+	if (base > end || owner->ofs_in_node >= end - base) {
+		gogeta_report_owner_error(seq, res, "owner_offset_invalid",
+					  blocknr, fp);
+		goto put_page;
+	}
+
+	index = base + owner->ofs_in_node;
+	if (le32_to_cpu(addr_array[index].blocknr) != blocknr)
+		gogeta_report_owner_error(seq, res, "owner_block_mismatch",
+					  blocknr, fp);
+	if (!gogeta_fp_equal(addr_array[index].fp, fp))
+		gogeta_report_owner_error(seq, res, "owner_fp_mismatch",
+					  blocknr, fp);
+
+put_page:
+	f2fs_put_page(node_page, 1);
+}
+
+static void gogeta_check_rht_owners(struct seq_file *seq,
+		struct f2fs_sb_info *sbi, struct gogeta_check_result *res,
+		struct gogeta_rht_entry *rht_entry, block_t blocknr,
+		struct gogeta_fp fp, s64 refcount)
+{
+	struct gogeta_owner_key *owners;
+	unsigned int owner_count;
+	unsigned int i;
+	int ret;
+
+	if (refcount > 0)
+		res->refcount_total += refcount;
+	ret = gogeta_owner_snapshot(rht_entry, &owners, &owner_count);
+	if (ret) {
+		gogeta_report_owner_error(seq, res, "owner_snapshot_failed",
+					  blocknr, fp);
+		return;
+	}
+	if (owner_count != refcount)
+		gogeta_report_owner_error(seq, res, "owner_refcount_mismatch",
+					  blocknr, fp);
+	for (i = 0; i < owner_count; i++)
+		gogeta_check_owner(seq, sbi, res, &owners[i], blocknr, fp);
+	gogeta_owner_snapshot_free(owners);
 }
 
 static void gogeta_check_sit_valid(struct seq_file *seq,
@@ -184,6 +286,8 @@ static void gogeta_check_rht_to_revmap(struct seq_file *seq,
 		if (refcount <= 0)
 			gogeta_report_error(seq, res, "rht_nonpositive_refcount",
 					    blocknr, fp);
+		gogeta_check_rht_owners(seq, sbi, res, rht_entry, blocknr,
+					fp, refcount);
 
 		xa_lock(&meta->revmap);
 		rev_entry = xa_load(&meta->revmap, blocknr);
@@ -212,8 +316,38 @@ static void gogeta_run_invariant_check(struct seq_file *seq,
 {
 	memset(res, 0, sizeof(*res));
 
+	down_write(&sbi->gogeta_meta.mapping_rwsem);
 	gogeta_check_revmap_to_rht(seq, sbi, res);
 	gogeta_check_rht_to_revmap(seq, sbi, res);
+	up_write(&sbi->gogeta_meta.mapping_rwsem);
+}
+
+static void gogeta_print_common_stats(struct seq_file *seq,
+		struct f2fs_sb_info *sbi, const struct gogeta_check_result *res)
+{
+	struct gogeta_meta *meta = &sbi->gogeta_meta;
+
+	seq_printf(seq, "rht_entries=%lu\n", res->rht_entries);
+	seq_printf(seq, "revmap_entries=%lu\n", res->revmap_entries);
+	seq_printf(seq, "owner_entries=%lu\n", res->owner_entries);
+	seq_printf(seq, "refcount_total=%lu\n", res->refcount_total);
+	seq_printf(seq, "owner_errors=%lu\n", res->owner_errors);
+	seq_printf(seq, "checked_sit_valid=%lu\n", res->sit_checked);
+	seq_printf(seq, "errors=%lu\n", res->errors);
+	seq_printf(seq, "gc_singleton_moves=%lld\n",
+		   atomic64_read(&meta->gc_singleton_moves));
+	seq_printf(seq, "gc_shared_moves=%lld\n",
+		   atomic64_read(&meta->gc_shared_moves));
+	seq_printf(seq, "gc_shared_owners_moved=%lld\n",
+		   atomic64_read(&meta->gc_shared_owners_moved));
+	seq_printf(seq, "gc_shared_retries=%lld\n",
+		   atomic64_read(&meta->gc_shared_retries));
+	seq_printf(seq, "gc_shared_rollbacks=%lld\n",
+		   atomic64_read(&meta->gc_shared_rollbacks));
+	seq_printf(seq, "gc_stale_summary_fallbacks=%lld\n",
+		   atomic64_read(&meta->gc_stale_summary_fallbacks));
+	seq_printf(seq, "rebuild_multi_pbn_repairs=%lld\n",
+		   atomic64_read(&meta->rebuild_multi_pbn_repairs));
 }
 
 static int gogeta_check_invariants_show(struct seq_file *seq, void *v)
@@ -227,10 +361,7 @@ static int gogeta_check_invariants_show(struct seq_file *seq, void *v)
 		seq_puts(seq, "FAIL gogetafs invariants\n");
 	else
 		seq_puts(seq, "OK gogetafs invariants\n");
-	seq_printf(seq, "rht_entries=%lu\n", res.rht_entries);
-	seq_printf(seq, "revmap_entries=%lu\n", res.revmap_entries);
-	seq_printf(seq, "checked_sit_valid=%lu\n", res.sit_checked);
-	seq_printf(seq, "errors=%lu\n", res.errors);
+	gogeta_print_common_stats(seq, sbi, &res);
 
 	return 0;
 }
@@ -242,10 +373,7 @@ static int gogeta_stats_show(struct seq_file *seq, void *v)
 
 	gogeta_run_invariant_check(NULL, sbi, &res);
 
-	seq_printf(seq, "rht_entries=%lu\n", res.rht_entries);
-	seq_printf(seq, "revmap_entries=%lu\n", res.revmap_entries);
-	seq_printf(seq, "checked_sit_valid=%lu\n", res.sit_checked);
-	seq_printf(seq, "errors=%lu\n", res.errors);
+	gogeta_print_common_stats(seq, sbi, &res);
 
 	return 0;
 }

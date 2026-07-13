@@ -236,8 +236,39 @@ static bool gogeta_rebuild_entry_empty(block_t blocknr, struct gogeta_fp fp)
     return blocknr == NULL_ADDR || blocknr == NEW_ADDR || fp.value == 0;
 }
 
+static struct gogeta_owner_key gogeta_owner_key_from_node(
+    struct page *node_page, unsigned int ofs_in_node)
+{
+    return (struct gogeta_owner_key) {
+        .ino = ino_of_node(node_page),
+        .nid = nid_of_node(node_page),
+        .nofs = ofs_of_node(node_page),
+        .ofs_in_node = ofs_in_node,
+    };
+}
+
+static int gogeta_rebuild_add_owner(struct gogeta_meta *meta,
+                                    struct gogeta_rht_entry *rht_entry,
+                                    const struct gogeta_owner_key *owner)
+{
+    s64 refcount;
+    int ret;
+
+    ret = gogeta_owner_add(meta, rht_entry, owner, GFP_NOFS);
+    if (ret == -EEXIST)
+        return -EUCLEAN;
+    if (ret)
+        return ret;
+
+    refcount = atomic64_inc_return(&rht_entry->refcount);
+    if (refcount != READ_ONCE(rht_entry->owner_count))
+        return -EUCLEAN;
+    return 0;
+}
+
 static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
-                                       block_t blocknr, struct gogeta_fp fp)
+                                       block_t blocknr, struct gogeta_fp fp,
+                                       const struct gogeta_owner_key *owner)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
     struct gogeta_rht_entry *rht_entry, *existing_rht;
@@ -253,8 +284,7 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
                       blocknr, rht_entry->fp.value, fp.value);
             return -EFSCORRUPTED;
         }
-        atomic64_add_return(1, &rht_entry->refcount);
-        return 0;
+        return gogeta_rebuild_add_owner(meta, rht_entry, owner);
     }
 
     existing_rht = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
@@ -286,6 +316,10 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
     rev_entry->blocknr = blocknr;
     rev_entry->fp = fp;
 
+    ret = gogeta_rebuild_add_owner(meta, rht_entry, owner);
+    if (ret)
+        goto free_entries;
+
     old_slot = xatable_cmpxchg(&meta->map_blocknr_to_pentry, blocknr, NULL,
                                rht_entry, GFP_NOFS);
     if (xa_is_err(old_slot)) {
@@ -298,8 +332,7 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
         gogeta_revmap_entry_free(meta, rev_entry);
         if (rht_entry->fp.value != fp.value)
             return -EFSCORRUPTED;
-        atomic64_add_return(1, &rht_entry->refcount);
-        return 0;
+        return gogeta_rebuild_add_owner(meta, rht_entry, owner);
     }
 
     old_rev = xa_store(&meta->revmap, blocknr, rev_entry, GFP_NOFS);
@@ -323,7 +356,6 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
         goto free_entries;
     }
 
-    atomic64_add_return(1, &rht_entry->refcount);
     return 0;
 
 free_entries:
@@ -385,6 +417,7 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
     for (i = base; i < end; i++) {
         block_t blocknr = le32_to_cpu(addr_array[i].blocknr);
         struct gogeta_fp fp = addr_array[i].fp;
+        struct gogeta_owner_key owner;
 
         if (gogeta_rebuild_entry_empty(blocknr, fp))
             continue;
@@ -396,7 +429,8 @@ static int gogeta_rebuild_node_page(struct f2fs_sb_info *sbi,
             return -EFSCORRUPTED;
         }
 
-        ret = gogeta_rebuild_upsert_block(sbi, blocknr, fp);
+        owner = gogeta_owner_key_from_node(node_page, i - base);
+        ret = gogeta_rebuild_upsert_block(sbi, blocknr, fp, &owner);
         if (ret)
             return ret;
     }
