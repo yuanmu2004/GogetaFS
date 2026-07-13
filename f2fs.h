@@ -1205,8 +1205,17 @@ struct gogeta_meta {
 	struct xarray revmap;			// runtime to hold rev entries
 	struct kmem_cache *revmap_entry_cache;
 	struct xatable map_blocknr_to_pentry; // for accelerating mount time to hold rev entries
+	struct kmem_cache *owner_cache;
+	struct rw_semaphore mapping_rwsem;
 
 	atomic64_t thread_num;
+	atomic64_t gc_singleton_moves;
+	atomic64_t gc_shared_moves;
+	atomic64_t gc_shared_owners_moved;
+	atomic64_t gc_shared_retries;
+	atomic64_t gc_shared_rollbacks;
+	atomic64_t gc_stale_summary_fallbacks;
+	atomic64_t rebuild_multi_pbn_repairs;
 	struct dentry *debugfs_dir;
 };
 
@@ -3312,6 +3321,22 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 			block_t new_blkaddr, struct gogeta_fp fp);
 int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio);
+
+bool gogeta_owner_key_equal(const struct gogeta_owner_key *a,
+			    const struct gogeta_owner_key *b);
+void gogeta_owner_entry_init(struct gogeta_rht_entry *entry);
+void gogeta_owner_entry_destroy(struct gogeta_meta *meta,
+				struct gogeta_rht_entry *entry);
+int gogeta_owner_add(struct gogeta_meta *meta,
+		     struct gogeta_rht_entry *entry,
+		     const struct gogeta_owner_key *key, gfp_t gfp);
+int gogeta_owner_remove(struct gogeta_meta *meta,
+			struct gogeta_rht_entry *entry,
+			const struct gogeta_owner_key *key);
+int gogeta_owner_snapshot(struct gogeta_rht_entry *entry,
+			  struct gogeta_owner_key **owners,
+			  unsigned int *owner_count);
+void gogeta_owner_snapshot_free(struct gogeta_owner_key *owners);
 
 /*
  * gogeta_debug.c

@@ -5,6 +5,18 @@
 
 #include "fingerprint.h"
 
+struct gogeta_owner_key {
+	u32 ino;
+	u32 nid;
+	unsigned int nofs;
+	unsigned short ofs_in_node;
+};
+
+struct gogeta_owner {
+	struct hlist_node node;
+	struct gogeta_owner_key key;
+};
+
 // FP to PBN mapping
 struct gogeta_rht_entry {
 	struct rhash_head node;
@@ -18,6 +30,12 @@ struct gogeta_rht_entry {
 	// If the resulting trust degree < 0, then the offset is updated.
 	// If the trust degree < 4, then the hint is not taken.
 	atomic64_t next_hint;
+	spinlock_t owner_lock;
+	struct gogeta_owner first_owner;
+	struct hlist_head extra_owners;
+	unsigned int owner_count;
+	bool first_owner_valid;
+	bool relocating;
 };
 
 struct gogeta_revmap_entry {

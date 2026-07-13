@@ -62,13 +62,19 @@ static inline struct gogeta_rht_entry *rht_entry_alloc(
     struct gogeta_meta *meta)
 {
     struct gogeta_rht_entry *entry = kmem_cache_zalloc(meta->rht_entry_cache, GFP_ATOMIC);
+
+    if (entry)
+        gogeta_owner_entry_init(entry);
     return entry;
 }
 
 static void gogeta_rht_entry_free(void *entry, void *arg)
 {
-    struct kmem_cache *c = (struct kmem_cache *)arg;
-    kmem_cache_free(c, entry);
+    struct gogeta_meta *meta = (struct gogeta_meta *)arg;
+    struct gogeta_rht_entry *rht_entry = entry;
+
+    gogeta_owner_entry_destroy(meta, rht_entry);
+    kmem_cache_free(meta->rht_entry_cache, entry);
 }
 
 static inline struct gogeta_revmap_entry *revmap_entry_alloc(struct gogeta_meta *meta)
@@ -92,6 +98,7 @@ static void gogeta_rht_and_rev_entry_free(void *entry, void *arg)
     if (rev_entry) {
         gogeta_revmap_entry_free(meta, rev_entry);
     }
+    gogeta_owner_entry_destroy(meta, rht_entry);
     kmem_cache_free(c, entry);
 }
 
@@ -166,21 +173,39 @@ int gogeta_meta_alloc(struct gogeta_meta *meta,
         ret = -ENOMEM;
         goto err_out3;
     }
+
+    meta->owner_cache = kmem_cache_create("gogeta_owner_cache",
+                                          sizeof(struct gogeta_owner),
+                                          0, 0, NULL);
+    if (meta->owner_cache == NULL) {
+        ret = -ENOMEM;
+        goto err_out4;
+    }
+
+    init_rwsem(&meta->mapping_rwsem);
     atomic64_set(&meta->thread_num, 0);
+    atomic64_set(&meta->gc_singleton_moves, 0);
+    atomic64_set(&meta->gc_shared_moves, 0);
+    atomic64_set(&meta->gc_shared_owners_moved, 0);
+    atomic64_set(&meta->gc_shared_retries, 0);
+    atomic64_set(&meta->gc_shared_rollbacks, 0);
+    atomic64_set(&meta->gc_stale_summary_fallbacks, 0);
+    atomic64_set(&meta->rebuild_multi_pbn_repairs, 0);
 
     ret = xatable_init(&meta->map_blocknr_to_pentry, ceil_log_2(meta->cpus) + 1);
     if (ret < 0)
-        goto err_out4;
+        goto err_out5;
 
     return 0;
 
+err_out5:
+    kmem_cache_destroy(meta->owner_cache);
 err_out4:
     kmem_cache_destroy(meta->revmap_entry_cache);
 err_out3:
     kmem_cache_destroy(meta->rht_entry_cache);
 err_out2:
-    rhashtable_free_and_destroy(&meta->rht, gogeta_rht_entry_free,
-                                meta->rht_entry_cache);
+    rhashtable_destroy(&meta->rht);
 err_out1:
     return ret;
 }
@@ -253,7 +278,7 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
 
     rev_entry = revmap_entry_alloc(meta);
     if (!rev_entry) {
-        gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+        gogeta_rht_entry_free(rht_entry, meta);
         return -ENOMEM;
     }
 
@@ -268,7 +293,7 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
         goto free_entries;
     }
     if (old_slot) {
-        gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+        gogeta_rht_entry_free(rht_entry, meta);
         rht_entry = old_slot;
         gogeta_revmap_entry_free(meta, rev_entry);
         if (rht_entry->fp.value != fp.value)
@@ -303,7 +328,7 @@ static int gogeta_rebuild_upsert_block(struct f2fs_sb_info *sbi,
 
 free_entries:
     gogeta_revmap_entry_free(meta, rev_entry);
-    gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+    gogeta_rht_entry_free(rht_entry, meta);
     return ret;
 }
 
@@ -423,6 +448,7 @@ void gogeta_meta_free(struct gogeta_meta *meta)
                                 gogeta_rht_and_rev_entry_free, meta);
     kmem_cache_destroy(meta->rht_entry_cache);
     kmem_cache_destroy(meta->revmap_entry_cache);
+    kmem_cache_destroy(meta->owner_cache);
 
     xa_destroy(&meta->revmap);
     xatable_destroy(&meta->map_blocknr_to_pentry);
@@ -820,7 +846,7 @@ fail2:
         f2fs_invalidate_blocks_raw(fio->sbi, blocknr);
     gogeta_revmap_entry_free(meta, rev_entry);
 fail1:
-    gogeta_rht_entry_free(rht_entry, meta->rht_entry_cache);
+    gogeta_rht_entry_free(rht_entry, meta);
 fail0:
     return ret;
 }
