@@ -775,6 +775,31 @@ static void __set_data_blkaddr(struct dnode_of_data *dn)
 	addr_array[base + dn->ofs_in_node].fp = dn->fp;
 }
 
+void gogeta_get_lfp(struct dnode_of_data *dn, block_t *blkaddr,
+		    struct gogeta_fp *fp)
+{
+	struct f2fs_node *raw_node = F2FS_NODE(dn->node_page);
+	struct f2fs_entry *addr_array;
+	int base = 0;
+
+	if (IS_INODE(dn->node_page) && f2fs_has_extra_attr(dn->inode))
+		base = get_extra_isize(dn->inode);
+	addr_array = blkaddr_in_node(raw_node);
+	*blkaddr = le32_to_cpu(addr_array[base + dn->ofs_in_node].blocknr);
+	*fp = addr_array[base + dn->ofs_in_node].fp;
+}
+
+struct gogeta_owner_key gogeta_owner_key_from_dnode(
+				struct dnode_of_data *dn)
+{
+	return (struct gogeta_owner_key) {
+		.ino = dn->inode->i_ino,
+		.nid = dn->nid,
+		.nofs = ofs_of_node(dn->node_page),
+		.ofs_in_node = dn->ofs_in_node,
+	};
+}
+
 /*
  * Lock ordering for the change of data block address:
  * ->data_page
@@ -2021,6 +2046,7 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
 	struct extent_info ei = {0,0,0};
 	struct node_info ni;
 	bool ipu_force = false;
+	bool gogeta_mapping_locked = false;
 	int err = 0;
 
 	set_new_dnode(&dn, inode, NULL, NULL, 0);
@@ -2037,9 +2063,17 @@ int f2fs_do_write_data_page(struct f2fs_io_info *fio)
 		goto got_it;
 	}
 
+	if (S_ISREG(inode->i_mode)) {
+		down_read(&fio->sbi->gogeta_meta.mapping_rwsem);
+		gogeta_mapping_locked = true;
+	}
+
 	/* Deadlock due to between page->lock and f2fs_lock_op */
-	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi))
+	if (fio->need_lock == LOCK_REQ && !f2fs_trylock_op(fio->sbi)) {
+		if (gogeta_mapping_locked)
+			up_read(&fio->sbi->gogeta_meta.mapping_rwsem);
 		return -EAGAIN;
+	}
 
 	err = f2fs_get_dnode_of_data(&dn, page->index, LOOKUP_NODE);
 	if (err)
@@ -2076,6 +2110,8 @@ got_it:
 		f2fs_put_dnode(&dn);
 		if (fio->need_lock == LOCK_REQ)
 			f2fs_unlock_op(fio->sbi);
+		if (gogeta_mapping_locked)
+			up_read(&fio->sbi->gogeta_meta.mapping_rwsem);
 		err = f2fs_inplace_write_data(fio);
 		if (err) {
 			if (f2fs_encrypted_file(inode))
@@ -2121,6 +2157,8 @@ out_writepage:
 out:
 	if (fio->need_lock == LOCK_REQ)
 		f2fs_unlock_op(fio->sbi);
+	if (gogeta_mapping_locked)
+		up_read(&fio->sbi->gogeta_meta.mapping_rwsem);
 	return err;
 }
 

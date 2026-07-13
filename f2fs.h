@@ -1082,6 +1082,7 @@ struct f2fs_io_info {
 	bool is_por;		/* indicate IO is from recovery or not */
 	bool retry;		/* need to reallocate block address */
 	bool gogeta_skip_old_blkaddr_release;	/* GogetaFS owns old block release */
+	bool gogeta_same_owner;	/* selected LFP already belongs to this dnode */
 	enum iostat_type io_type;	/* io type */
 	struct writeback_control *io_wbc; /* writeback control */
 	struct bio **bio;		/* bio for ipu */
@@ -3314,7 +3315,13 @@ int gogeta_rebuild_meta(struct f2fs_sb_info *sbi);
 
 bool gogeta_block_owned(struct f2fs_sb_info *sbi, block_t blkaddr);
 int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr);
-int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr);
+void gogeta_get_lfp(struct dnode_of_data *dn, block_t *blkaddr,
+		    struct gogeta_fp *fp);
+struct gogeta_owner_key gogeta_owner_key_from_dnode(
+				struct dnode_of_data *dn);
+int gogeta_release_old_block(struct dnode_of_data *dn,
+			     block_t old_blkaddr,
+			     struct gogeta_fp old_fp);
 int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
 			struct gogeta_fp *fp);
 int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,

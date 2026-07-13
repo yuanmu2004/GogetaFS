@@ -519,6 +519,10 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 	int nr_free = 0, ofs = dn->ofs_in_node, len = count;
 	struct f2fs_entry *addr;
 	int base = 0;
+	bool gogeta_mapping_locked = S_ISREG(dn->inode->i_mode);
+
+	if (gogeta_mapping_locked)
+		down_read(&sbi->gogeta_meta.mapping_rwsem);
 
 	if (IS_INODE(dn->node_page) && f2fs_has_extra_attr(dn->inode))
 		base = get_extra_isize(dn->inode);
@@ -528,6 +532,7 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 
 	for (; count > 0; count--, addr++, dn->ofs_in_node++) {
 		block_t blkaddr = le32_to_cpu(addr->blocknr);
+		struct gogeta_fp old_fp = addr->fp;
 
 		if (blkaddr == NULL_ADDR)
 			continue;
@@ -540,7 +545,7 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 					DATA_GENERIC_ENHANCE))
 			continue;
 
-		gogeta_release_old_block(dn->inode, blkaddr);
+		gogeta_release_old_block(dn, blkaddr, old_fp);
 		if (dn->ofs_in_node == 0 && IS_INODE(dn->node_page))
 			clear_inode_flag(dn->inode, FI_FIRST_BLOCK_WRITTEN);
 		nr_free++;
@@ -558,6 +563,8 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
 		dec_valid_block_count(sbi, dn->inode, nr_free);
 	}
 	dn->ofs_in_node = ofs;
+	if (gogeta_mapping_locked)
+		up_read(&sbi->gogeta_meta.mapping_rwsem);
 
 	f2fs_update_time(sbi, REQ_TIME);
 	trace_f2fs_truncate_data_blocks_range(dn->inode, dn->nid,
@@ -1077,7 +1084,7 @@ static int __roll_back_blkaddrs(struct inode *inode, block_t *blkaddr,
 		ret = f2fs_get_dnode_of_data(&dn, off + i, LOOKUP_NODE_RA);
 		if (ret) {
 			dec_valid_block_count(sbi, inode, 1);
-			gogeta_release_old_block(inode, *blkaddr);
+			gogeta_put_block(sbi, *blkaddr);
 		} else {
 			f2fs_update_data_blkaddr(&dn, *blkaddr);
 		}
@@ -1309,7 +1316,11 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 		return ret;
 
 	dn->ofs_in_node = ofs_in_node;
+	down_read(&sbi->gogeta_meta.mapping_rwsem);
 	for (index = start; index < end; index++, dn->ofs_in_node++) {
+		struct gogeta_fp old_fp;
+		block_t old_blkaddr;
+
 		dn->data_blkaddr = datablock_addr(dn->inode,
 					dn->node_page, dn->ofs_in_node);
 		/*
@@ -1330,10 +1341,12 @@ static int f2fs_do_zero_range(struct dnode_of_data *dn, pgoff_t start,
 			break;
 		}
 
-		gogeta_release_old_block(dn->inode, dn->data_blkaddr);
+		gogeta_get_lfp(dn, &old_blkaddr, &old_fp);
 		dn->data_blkaddr = NEW_ADDR;
 		f2fs_set_data_blkaddr(dn);
+		gogeta_release_old_block(dn, old_blkaddr, old_fp);
 	}
+	up_read(&sbi->gogeta_meta.mapping_rwsem);
 
 	f2fs_update_extent_cache_range(dn, start, 0, index - start);
 

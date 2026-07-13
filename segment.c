@@ -237,13 +237,17 @@ static int __revoke_inmem_pages(struct inode *inode,
 		if (recover) {
 			struct dnode_of_data dn;
 			struct node_info ni;
+			struct gogeta_fp old_fp;
+			block_t old_blkaddr;
 
 			trace_f2fs_commit_inmem_page(page, INMEM_REVOKE);
 retry:
+			down_read(&sbi->gogeta_meta.mapping_rwsem);
 			set_new_dnode(&dn, inode, NULL, NULL, 0);
 			err = f2fs_get_dnode_of_data(&dn, page->index,
 								LOOKUP_NODE);
 			if (err) {
+				up_read(&sbi->gogeta_meta.mapping_rwsem);
 				if (err == -ENOMEM) {
 					congestion_wait(BLK_RW_ASYNC, HZ/50);
 					cond_resched();
@@ -256,16 +260,19 @@ retry:
 			err = f2fs_get_node_info(sbi, dn.nid, &ni);
 			if (err) {
 				f2fs_put_dnode(&dn);
+				up_read(&sbi->gogeta_meta.mapping_rwsem);
 				return err;
 			}
 
 			if (cur->old_addr == NEW_ADDR) {
-				gogeta_release_old_block(inode, dn.data_blkaddr);
+				gogeta_get_lfp(&dn, &old_blkaddr, &old_fp);
 				f2fs_update_data_blkaddr(&dn, NEW_ADDR);
+				gogeta_release_old_block(&dn, old_blkaddr, old_fp);
 			} else
 				f2fs_replace_block(sbi, &dn, dn.data_blkaddr,
 					cur->old_addr, ni.version, true, true);
 			f2fs_put_dnode(&dn);
+			up_read(&sbi->gogeta_meta.mapping_rwsem);
 		}
 next:
 		/* we don't need to invalidate this in the sccessful status */
@@ -3279,6 +3286,7 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 	struct inode *inode = dn->inode;
 	struct page *page = fio->page;
 	block_t old_blkaddr = fio->old_blkaddr;
+	struct gogeta_fp old_fp = { .value = 0 };
 	bool gogeta_data = S_ISREG(inode->i_mode);
 	int err = 0;
 
@@ -3286,6 +3294,7 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 	
 	if (gogeta_data) {
 		// only deduplication for regular file
+		gogeta_get_lfp(dn, &old_blkaddr, &old_fp);
 		err = gogeta_dedup_one_page_acc(dn, fio);
 	} else {
 		set_page_writeback(page);
@@ -3299,8 +3308,8 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 		return;
 
 	f2fs_update_data_blkaddr(dn, fio->new_blkaddr);
-	if (gogeta_data)
-		gogeta_release_old_block(inode, old_blkaddr);
+	if (gogeta_data && !fio->gogeta_same_owner)
+		gogeta_release_old_block(dn, old_blkaddr, old_fp);
 
 	f2fs_update_iostat(sbi, fio->io_type, F2FS_BLKSIZE);
 }

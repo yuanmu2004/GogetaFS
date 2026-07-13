@@ -575,9 +575,16 @@ int gogeta_put_block(struct f2fs_sb_info *sbi, block_t blkaddr)
     return 0;
 }
 
-int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr)
+int gogeta_release_old_block(struct dnode_of_data *dn,
+                             block_t old_blkaddr,
+                             struct gogeta_fp old_fp)
 {
+    struct inode *inode = dn->inode;
     struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_rht_entry *rht_entry;
+    struct gogeta_owner_key owner;
+    int ret;
 
     if (old_blkaddr == NULL_ADDR || old_blkaddr == NEW_ADDR)
         return 0;
@@ -588,6 +595,18 @@ int gogeta_release_old_block(struct inode *inode, block_t old_blkaddr)
         f2fs_invalidate_blocks_raw(sbi, old_blkaddr);
         return 0;
     }
+
+    rht_entry = rhashtable_lookup(&meta->rht, &old_fp,
+                                  gogeta_rht_params);
+    if (!rht_entry)
+        return -EFSCORRUPTED;
+    if (le64_to_cpu(rht_entry->blocknr) != old_blkaddr)
+        return -EFSCORRUPTED;
+
+    owner = gogeta_owner_key_from_dnode(dn);
+    ret = gogeta_owner_remove(meta, rht_entry, &owner);
+    if (ret)
+        return ret;
 
     return gogeta_put_block(sbi, old_blkaddr);
 }
@@ -792,9 +811,9 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
     struct super_block *sb = meta->sb;
     struct gogeta_rht_entry *rht_entry;
     struct gogeta_revmap_entry *rev_entry;
+    struct gogeta_owner_key owner;
     void *old_rev_entry;
     int cpu, idx;
-    int64_t refcount;
     unsigned long blocknr;
     int ret;
     bool block_allocated = false;
@@ -823,6 +842,12 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
                   fio->old_blkaddr);
 
     gogeta_init_entry(rht_entry, fp, blocknr);
+
+    owner = gogeta_owner_key_from_dnode(dn);
+    ret = gogeta_owner_add(meta, rht_entry, &owner, GFP_NOFS);
+    if (ret)
+        goto fail2;
+    atomic64_set(&rht_entry->refcount, 1);
 
     rev_entry->blocknr = blocknr;
     rev_entry->fp = fp;
@@ -866,8 +891,6 @@ static int __gogeta_handle_new_block(struct dnode_of_data *dn, struct f2fs_io_in
         goto fail2;
     }
 
-    refcount = atomic64_cmpxchg(&rht_entry->refcount, 0, 1);
-    BUG_ON(refcount != 0);
     if (gogeta_dbg_track_block(blocknr) || gogeta_dbg_track_fp(fp))
         gogeta_dbg_warn(fio->sbi,
                   "GogetaFS DBG: new_block_rht_insert_ok blocknr=%lu fp=%llx ref=1 rht=%px rev=%px",
@@ -895,10 +918,17 @@ int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio)
     gfp_t gfp_flags = GFP_NOFS;
     void *kaddr;
     struct gogeta_fp fp;
+    struct gogeta_fp old_fp;
+    struct gogeta_owner_key owner;
+    block_t old_blkaddr;
     unsigned long blocknr;
     struct buffer_head *bh;
     s64 old_ref;
     int ret;
+
+    fio->gogeta_same_owner = false;
+    gogeta_get_lfp(dn, &old_blkaddr, &old_fp);
+    owner = gogeta_owner_key_from_dnode(dn);
 
     /* wait for GCed page writeback via META_MAPPING */
     f2fs_wait_on_block_writeback(inode, fio->old_blkaddr);
@@ -924,7 +954,7 @@ retry:
         return ret;
     }
 
-    blocknr = rht_entry->blocknr;
+    blocknr = le64_to_cpu(rht_entry->blocknr);
 
     BUG_ON(blocknr == 0);
     BUG_ON(sb->s_blocksize != PAGE_SIZE);
@@ -952,6 +982,13 @@ retry:
 
     // refcount
     if (fio->duplicated) {
+        if (old_blkaddr == blocknr && old_fp.value == fp.value) {
+            fio->gogeta_same_owner = true;
+            fio->last_accessed = rht_entry;
+            rcu_read_unlock();
+            return 0;
+        }
+
         old_ref = atomic64_fetch_add_unless(&rht_entry->refcount, 1, 0);
 
         if (gogeta_dbg_track_block(blocknr))
@@ -963,6 +1000,13 @@ retry:
         if (old_ref == 0) {
             rcu_read_unlock();
             goto retry;
+        }
+        ret = gogeta_owner_add(&sbi->gogeta_meta, rht_entry, &owner,
+                               GFP_ATOMIC);
+        if (ret) {
+            atomic64_dec(&rht_entry->refcount);
+            rcu_read_unlock();
+            return ret == -EEXIST ? -EUCLEAN : ret;
         }
         fio->last_accessed = rht_entry;
     } else {
@@ -1140,6 +1184,9 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
     const char *speculative_addr;
     int64_t ret;
     struct buffer_head *bh;
+    struct gogeta_owner_key owner;
+    struct gogeta_fp old_fp;
+    block_t old_blkaddr;
 
     // To make sure that pentry will not be released while we
     // are reading its content.
@@ -1185,6 +1232,21 @@ static int check_hint(struct dnode_of_data *dn, struct f2fs_io_info *fio, struct
     if (ret != 0) {
         atomic64_add_return(-1, &speculative_pentry->refcount);
         return 0;
+    }
+
+    gogeta_get_lfp(dn, &old_blkaddr, &old_fp);
+    if (old_blkaddr == speculative_blocknr &&
+            old_fp.value == speculative_pentry->fp.value) {
+        atomic64_dec(&speculative_pentry->refcount);
+        fio->gogeta_same_owner = true;
+    } else {
+        owner = gogeta_owner_key_from_dnode(dn);
+        ret = gogeta_owner_add(meta, speculative_pentry, &owner,
+                               GFP_NOFS);
+        if (ret) {
+            atomic64_dec(&speculative_pentry->refcount);
+            return ret == -EEXIST ? -EUCLEAN : ret;
+        }
     }
 
     fio->last_accessed = speculative_pentry;
@@ -1259,6 +1321,7 @@ int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio
     int cpu;
     int ret;
 
+    fio->gogeta_same_owner = false;
     cpu = get_cpu();
     fio->last_accessed = per_cpu(last_accessed_fpentry_per_cpu, cpu);
     fio->stream_trust_degree = per_cpu(stream_trust_degree_per_cpu, cpu);
