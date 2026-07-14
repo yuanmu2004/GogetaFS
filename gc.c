@@ -1021,6 +1021,7 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	unsigned int updated = 0;
 	bool prepared = false;
 	bool have_dnode = false;
+	bool cp_locked = false;
 	bool is_dirty = false;
 	int err = 0;
 
@@ -1036,6 +1037,12 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 		f2fs_put_page(page, 1);
 		return -EAGAIN;
 	}
+	if (!f2fs_trylock_op(sbi)) {
+		atomic64_inc(&sbi->gogeta_meta.gc_shared_retries);
+		err = -EAGAIN;
+		goto out;
+	}
+	cp_locked = true;
 	err = gogeta_gc_prepare_move(sbi, old_blkaddr, &move);
 	if (err) {
 		if (err == -EAGAIN) {
@@ -1182,6 +1189,8 @@ out:
 		gogeta_gc_abort_move(sbi, &move);
 	if (page)
 		f2fs_put_page(page, 1);
+	if (cp_locked)
+		f2fs_unlock_op(sbi);
 	up_write(&sbi->gogeta_meta.mapping_rwsem);
 	return err;
 }
