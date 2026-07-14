@@ -1214,10 +1214,22 @@ struct gogeta_meta {
 	atomic64_t gc_shared_moves;
 	atomic64_t gc_shared_owners_moved;
 	atomic64_t gc_shared_retries;
+	atomic64_t gc_owner_resolve_misses;
+	atomic64_t gc_mapping_lock_retries;
+	atomic64_t gc_prepare_retries;
 	atomic64_t gc_shared_rollbacks;
 	atomic64_t gc_stale_summary_fallbacks;
 	atomic64_t rebuild_multi_pbn_repairs;
 	struct dentry *debugfs_dir;
+};
+
+struct gogeta_gc_move {
+	struct gogeta_rht_entry *entry;
+	struct gogeta_owner_key *owners;
+	unsigned int owner_count;
+	struct gogeta_fp fp;
+	block_t old_blkaddr;
+	block_t new_blkaddr;
 };
 
 struct f2fs_sb_info {
@@ -3322,10 +3334,15 @@ struct gogeta_owner_key gogeta_owner_key_from_dnode(
 int gogeta_release_old_block(struct dnode_of_data *dn,
 			     block_t old_blkaddr,
 			     struct gogeta_fp old_fp);
+int gogeta_gc_resolve_owner(struct f2fs_sb_info *sbi, block_t blkaddr,
+			    struct gogeta_fp *fp,
+			    struct gogeta_owner_key *owner);
 int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
-			struct gogeta_fp *fp);
-int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
-			block_t new_blkaddr, struct gogeta_fp fp);
+			   struct gogeta_gc_move *move);
+int gogeta_gc_commit_move(struct f2fs_sb_info *sbi,
+			  struct gogeta_gc_move *move);
+void gogeta_gc_abort_move(struct f2fs_sb_info *sbi,
+			  struct gogeta_gc_move *move);
 int gogeta_dedup_one_page(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 int gogeta_dedup_one_page_acc(struct dnode_of_data *dn, struct f2fs_io_info *fio);
 

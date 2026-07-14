@@ -342,6 +342,12 @@ static void gogeta_print_common_stats(struct seq_file *seq,
 		   atomic64_read(&meta->gc_shared_owners_moved));
 	seq_printf(seq, "gc_shared_retries=%lld\n",
 		   atomic64_read(&meta->gc_shared_retries));
+	seq_printf(seq, "gc_owner_resolve_misses=%lld\n",
+		   atomic64_read(&meta->gc_owner_resolve_misses));
+	seq_printf(seq, "gc_mapping_lock_retries=%lld\n",
+		   atomic64_read(&meta->gc_mapping_lock_retries));
+	seq_printf(seq, "gc_prepare_retries=%lld\n",
+		   atomic64_read(&meta->gc_prepare_retries));
 	seq_printf(seq, "gc_shared_rollbacks=%lld\n",
 		   atomic64_read(&meta->gc_shared_rollbacks));
 	seq_printf(seq, "gc_stale_summary_fallbacks=%lld\n",

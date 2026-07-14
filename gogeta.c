@@ -188,6 +188,9 @@ int gogeta_meta_alloc(struct gogeta_meta *meta,
     atomic64_set(&meta->gc_shared_moves, 0);
     atomic64_set(&meta->gc_shared_owners_moved, 0);
     atomic64_set(&meta->gc_shared_retries, 0);
+    atomic64_set(&meta->gc_owner_resolve_misses, 0);
+    atomic64_set(&meta->gc_mapping_lock_retries, 0);
+    atomic64_set(&meta->gc_prepare_retries, 0);
     atomic64_set(&meta->gc_shared_rollbacks, 0);
     atomic64_set(&meta->gc_stale_summary_fallbacks, 0);
     atomic64_set(&meta->rebuild_multi_pbn_repairs, 0);
@@ -611,26 +614,111 @@ int gogeta_release_old_block(struct dnode_of_data *dn,
     return gogeta_put_block(sbi, old_blkaddr);
 }
 
+static bool gogeta_owner_points_to(struct f2fs_sb_info *sbi,
+                                   const struct gogeta_owner_key *owner,
+                                   block_t blkaddr, struct gogeta_fp fp)
+{
+    struct page *node_page;
+    struct f2fs_node *raw_node;
+    struct f2fs_entry *addr_array;
+    bool is_inode;
+    bool matches = false;
+    int base, end;
+    unsigned int index;
+
+    node_page = f2fs_get_node_page(sbi, owner->nid);
+    if (IS_ERR(node_page))
+        return false;
+    if (ino_of_node(node_page) != owner->ino ||
+            nid_of_node(node_page) != owner->nid ||
+            ofs_of_node(node_page) != owner->nofs)
+        goto out;
+
+    raw_node = F2FS_NODE(node_page);
+    addr_array = blkaddr_in_node(raw_node);
+    is_inode = RAW_IS_INODE(raw_node);
+    base = is_inode ? offset_in_addr(&raw_node->i) : 0;
+    end = is_inode ? DEF_ADDRS_PER_INODE -
+          gogeta_raw_inline_xattr_addrs(&raw_node->i) :
+          DEF_ADDRS_PER_BLOCK;
+    if (base > end || owner->ofs_in_node >= end - base)
+        goto out;
+
+    index = base + owner->ofs_in_node;
+    matches = le32_to_cpu(addr_array[index].blocknr) == blkaddr &&
+              addr_array[index].fp.value == fp.value;
+out:
+    f2fs_put_page(node_page, 1);
+    return matches;
+}
+
+int gogeta_gc_resolve_owner(struct f2fs_sb_info *sbi, block_t blkaddr,
+                            struct gogeta_fp *fp,
+                            struct gogeta_owner_key *owner)
+{
+    struct gogeta_meta *meta = &sbi->gogeta_meta;
+    struct gogeta_revmap_entry *rev_entry;
+    struct gogeta_rht_entry *rht_entry;
+    struct gogeta_owner_key *owners = NULL;
+    struct gogeta_fp found_fp;
+    unsigned int owner_count = 0;
+    unsigned int i;
+    int ret = -EAGAIN;
+
+    down_read(&meta->mapping_rwsem);
+    rev_entry = xa_load(&meta->revmap, blkaddr);
+    if (!rev_entry) {
+        ret = -ENOENT;
+        goto out_unlock;
+    }
+    found_fp = rev_entry->fp;
+    rht_entry = rhashtable_lookup(&meta->rht, &found_fp,
+                                  gogeta_rht_params);
+    if (!rht_entry || le64_to_cpu(rht_entry->blocknr) != blkaddr) {
+        ret = -EUCLEAN;
+        goto out_unlock;
+    }
+
+    ret = gogeta_owner_snapshot(rht_entry, &owners, &owner_count);
+    if (ret)
+        goto out_unlock;
+    ret = -EAGAIN;
+    for (i = 0; i < owner_count; i++) {
+        if (!gogeta_owner_points_to(sbi, &owners[i], blkaddr, found_fp))
+            continue;
+        *fp = found_fp;
+        *owner = owners[i];
+        ret = 0;
+        break;
+    }
+
+    gogeta_owner_snapshot_free(owners);
+out_unlock:
+    up_read(&meta->mapping_rwsem);
+    return ret;
+}
+
 int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
-                           struct gogeta_fp *fp)
+                           struct gogeta_gc_move *move)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
     struct gogeta_revmap_entry *rev_entry;
     struct gogeta_rht_entry *rht_entry;
     struct gogeta_fp found_fp;
-    block_t rht_blkaddr;
+    unsigned int i;
     s64 refcount;
+    int ret;
+
+    memset(move, 0, sizeof(*move));
 
     if (old_blkaddr == NULL_ADDR || old_blkaddr == NEW_ADDR)
         return -ENOENT;
     if (GET_SEGNO(sbi, old_blkaddr) == NULL_SEGNO)
         return -ENOENT;
 
-    xa_lock(&meta->revmap);
     rev_entry = xa_load(&meta->revmap, old_blkaddr);
     if (rev_entry)
         found_fp = rev_entry->fp;
-    xa_unlock(&meta->revmap);
 
     if (!rev_entry)
         return -ENOENT;
@@ -652,47 +740,78 @@ int gogeta_gc_prepare_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
         return -EFSCORRUPTED;
     }
 
-    rht_blkaddr = le64_to_cpu(rht_entry->blocknr);
-    if (rht_blkaddr != old_blkaddr) {
+    if (le64_to_cpu(rht_entry->blocknr) != old_blkaddr) {
         f2fs_warn(sbi,
                   "GogetaFS GC: revmap/rht mismatch old=%u rht=%u fp=%llx",
-                  old_blkaddr, rht_blkaddr, found_fp.value);
+                  old_blkaddr,
+                  (block_t)le64_to_cpu(rht_entry->blocknr),
+                  found_fp.value);
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_prepare_mismatch old=%u rht=%u fp=%llx",
-                  old_blkaddr, rht_blkaddr, found_fp.value);
+                  old_blkaddr,
+                  (block_t)le64_to_cpu(rht_entry->blocknr),
+                  found_fp.value);
         return -EFSCORRUPTED;
     }
 
     refcount = atomic64_read(&rht_entry->refcount);
-    if (refcount != 1) {
-        gogeta_dbg_info(sbi,
-                  "GogetaFS DBG: gc_prepare_skip_shared old=%u fp=%llx ref=%lld",
-                  old_blkaddr, found_fp.value, (long long)refcount);
-        return -EAGAIN;
+    if (refcount <= 0)
+        return -EUCLEAN;
+
+    ret = gogeta_owner_snapshot(rht_entry, &move->owners,
+                                &move->owner_count);
+    if (ret)
+        return ret;
+    if (move->owner_count != refcount) {
+        gogeta_owner_snapshot_free(move->owners);
+        move->owners = NULL;
+        return -EUCLEAN;
+    }
+    for (i = 0; i < move->owner_count; i++) {
+        if (!gogeta_owner_points_to(sbi, &move->owners[i], old_blkaddr,
+                                    found_fp)) {
+            gogeta_owner_snapshot_free(move->owners);
+            move->owners = NULL;
+            move->owner_count = 0;
+            return -EAGAIN;
+        }
     }
 
-    *fp = found_fp;
-    gogeta_dbg_info(sbi,
-              "GogetaFS DBG: gc_prepare_ok old=%u fp=%llx ref=%lld",
-              old_blkaddr, found_fp.value, (long long)refcount);
+    spin_lock(&rht_entry->owner_lock);
+    if (rht_entry->relocating) {
+        spin_unlock(&rht_entry->owner_lock);
+        gogeta_owner_snapshot_free(move->owners);
+        move->owners = NULL;
+        move->owner_count = 0;
+        return -EAGAIN;
+    }
+    rht_entry->relocating = true;
+    spin_unlock(&rht_entry->owner_lock);
+
+    move->entry = rht_entry;
+    move->fp = found_fp;
+    move->old_blkaddr = old_blkaddr;
+    move->new_blkaddr = NULL_ADDR;
     return 0;
 }
 
-int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
-                          block_t new_blkaddr, struct gogeta_fp fp)
+int gogeta_gc_commit_move(struct f2fs_sb_info *sbi,
+                          struct gogeta_gc_move *move)
 {
     struct gogeta_meta *meta = &sbi->gogeta_meta;
     struct gogeta_revmap_entry *rev_entry;
-    struct gogeta_rht_entry *rht_entry;
+    struct gogeta_rht_entry *rht_entry = move->entry;
     void *old_slot;
     void *erased;
-    block_t rht_blkaddr;
-    s64 refcount;
+    void *xatable_old;
+    block_t old_blkaddr = move->old_blkaddr;
+    block_t new_blkaddr = move->new_blkaddr;
+    s64 refcount = atomic64_read(&rht_entry->refcount);
 
     if (old_blkaddr == new_blkaddr) {
         gogeta_dbg_info(sbi,
                   "GogetaFS DBG: gc_commit_same_block old=%u new=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value);
+                  old_blkaddr, new_blkaddr, move->fp.value);
         return -EAGAIN;
     }
 
@@ -700,62 +819,68 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
             gogeta_dbg_track_block(new_blkaddr)) {
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_target_start old=%u new=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value);
+                  old_blkaddr, new_blkaddr, move->fp.value);
         gogeta_dbg_stack();
     }
 
-    xa_lock(&meta->revmap);
     rev_entry = xa_load(&meta->revmap, old_blkaddr);
-    xa_unlock(&meta->revmap);
     if (!rev_entry) {
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_missing_revmap old=%u new=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value);
+                  old_blkaddr, new_blkaddr, move->fp.value);
         return -ENOENT;
     }
-    if (rev_entry->fp.value != fp.value) {
+    if (rev_entry->fp.value != move->fp.value) {
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_revmap_fp_mismatch old=%u new=%u expected_fp=%llx actual_fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value, rev_entry->fp.value);
+                  old_blkaddr, new_blkaddr, move->fp.value,
+                  rev_entry->fp.value);
         return -EFSCORRUPTED;
     }
 
-    rht_entry = rhashtable_lookup(&meta->rht, &fp, gogeta_rht_params);
-    if (!rht_entry) {
-        gogeta_dbg_warn(sbi,
-                  "GogetaFS DBG: gc_commit_missing_rht old=%u new=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value);
-        return -EFSCORRUPTED;
-    }
-
-    rht_blkaddr = le64_to_cpu(rht_entry->blocknr);
-    if (rht_blkaddr != old_blkaddr) {
+    if (rhashtable_lookup(&meta->rht, &move->fp,
+                          gogeta_rht_params) != rht_entry ||
+            le64_to_cpu(rht_entry->blocknr) != old_blkaddr) {
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_rht_mismatch old=%u new=%u rht=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, rht_blkaddr, fp.value);
+                  old_blkaddr, new_blkaddr,
+                  (block_t)le64_to_cpu(rht_entry->blocknr),
+                  move->fp.value);
         return -EFSCORRUPTED;
     }
 
-    refcount = atomic64_read(&rht_entry->refcount);
-    if (refcount != 1) {
-        gogeta_dbg_info(sbi,
-                  "GogetaFS DBG: gc_commit_skip_shared old=%u new=%u fp=%llx ref=%lld",
-                  old_blkaddr, new_blkaddr, fp.value, (long long)refcount);
-        return -EAGAIN;
+    if (refcount <= 0 || refcount != move->owner_count)
+        return -EUCLEAN;
+
+    xatable_old = xatable_load(&meta->map_blocknr_to_pentry,
+                               old_blkaddr);
+    if (xatable_old == rht_entry) {
+        old_slot = xatable_cmpxchg(&meta->map_blocknr_to_pentry,
+                                   new_blkaddr, NULL, rht_entry,
+                                   GFP_NOFS);
+        if (xa_is_err(old_slot))
+            return xa_err(old_slot);
+        if (old_slot)
+            return -EEXIST;
     }
 
     old_slot = xa_store(&meta->revmap, new_blkaddr, rev_entry, GFP_ATOMIC);
     if (xa_is_err(old_slot)) {
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_store_new_failed old=%u new=%u fp=%llx err=%d",
-                  old_blkaddr, new_blkaddr, fp.value, xa_err(old_slot));
+                  old_blkaddr, new_blkaddr, move->fp.value,
+                  xa_err(old_slot));
+        if (xatable_old == rht_entry)
+            xatable_erase(&meta->map_blocknr_to_pentry, new_blkaddr);
         return xa_err(old_slot);
     }
     if (old_slot) {
         xa_store(&meta->revmap, new_blkaddr, old_slot, GFP_ATOMIC);
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_new_slot_exists old=%u new=%u fp=%llx",
-                  old_blkaddr, new_blkaddr, fp.value);
+                  old_blkaddr, new_blkaddr, move->fp.value);
+        if (xatable_old == rht_entry)
+            xatable_erase(&meta->map_blocknr_to_pentry, new_blkaddr);
         return -EEXIST;
     }
 
@@ -768,23 +893,59 @@ int gogeta_gc_commit_move(struct f2fs_sb_info *sbi, block_t old_blkaddr,
             xa_store(&meta->revmap, old_blkaddr, rev_entry, GFP_ATOMIC);
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_erase_old_mismatch old=%u new=%u fp=%llx erased=%px rev=%px",
-                  old_blkaddr, new_blkaddr, fp.value, erased, rev_entry);
+                  old_blkaddr, new_blkaddr, move->fp.value, erased,
+                  rev_entry);
+        if (xatable_old == rht_entry)
+            xatable_erase(&meta->map_blocknr_to_pentry, new_blkaddr);
         return -EFSCORRUPTED;
     }
 
-    rev_entry->blocknr = new_blkaddr;
+    rev_entry->blocknr = cpu_to_le64(new_blkaddr);
     rht_entry->blocknr = cpu_to_le64(new_blkaddr);
+    if (xatable_old == rht_entry)
+        xatable_erase(&meta->map_blocknr_to_pentry, old_blkaddr);
+    f2fs_invalidate_blocks_raw(sbi, old_blkaddr);
+    if (move->owner_count == 1)
+        atomic64_inc(&meta->gc_singleton_moves);
+    else {
+        atomic64_inc(&meta->gc_shared_moves);
+        atomic64_add(move->owner_count,
+                     &meta->gc_shared_owners_moved);
+    }
+    spin_lock(&rht_entry->owner_lock);
+    rht_entry->relocating = false;
+    spin_unlock(&rht_entry->owner_lock);
+    gogeta_owner_snapshot_free(move->owners);
+    move->owners = NULL;
     if (gogeta_dbg_track_block(old_blkaddr) ||
             gogeta_dbg_track_block(new_blkaddr) ||
-            gogeta_dbg_track_fp(fp))
+            gogeta_dbg_track_fp(move->fp))
         gogeta_dbg_warn(sbi,
                   "GogetaFS DBG: gc_commit_target_ok old=%u new=%u fp=%llx ref=%lld",
-                  old_blkaddr, new_blkaddr, fp.value,
+                  old_blkaddr, new_blkaddr, move->fp.value,
                   (long long)refcount);
     gogeta_dbg_info(sbi,
               "GogetaFS DBG: gc_commit_ok old=%u new=%u fp=%llx ref=%lld",
-              old_blkaddr, new_blkaddr, fp.value, (long long)refcount);
+              old_blkaddr, new_blkaddr, move->fp.value,
+              (long long)refcount);
     return 0;
+}
+
+void gogeta_gc_abort_move(struct f2fs_sb_info *sbi,
+                          struct gogeta_gc_move *move)
+{
+    if (move->new_blkaddr != NULL_ADDR &&
+            move->new_blkaddr != NEW_ADDR &&
+            GET_SEGNO(sbi, move->new_blkaddr) != NULL_SEGNO)
+        f2fs_invalidate_blocks_raw(sbi, move->new_blkaddr);
+    if (move->entry) {
+        spin_lock(&move->entry->owner_lock);
+        move->entry->relocating = false;
+        spin_unlock(&move->entry->owner_lock);
+    }
+    gogeta_owner_snapshot_free(move->owners);
+    move->owners = NULL;
+    move->owner_count = 0;
 }
 
 static void __gogeta_alloc_and_write(struct dnode_of_data *dn, struct f2fs_io_info *fio)

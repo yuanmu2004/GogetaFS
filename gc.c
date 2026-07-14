@@ -924,6 +924,74 @@ out:
 	return err;
 }
 
+static int gogeta_update_gc_owner(struct f2fs_sb_info *sbi,
+		const struct gogeta_owner_key *owner, block_t expected,
+		block_t target, struct gogeta_fp fp)
+{
+	struct inode *inode;
+	struct dnode_of_data dn;
+	struct gogeta_fp current_fp;
+	block_t current_blkaddr;
+	block_t bidx;
+	int ret;
+
+	inode = f2fs_iget(sbi->sb, owner->ino);
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	if (is_bad_inode(inode) || !S_ISREG(inode->i_mode)) {
+		ret = -EUCLEAN;
+		goto out_inode;
+	}
+
+	bidx = f2fs_start_bidx_of_node(owner->nofs, inode) +
+		owner->ofs_in_node;
+	set_new_dnode(&dn, inode, NULL, NULL, 0);
+	ret = f2fs_get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
+	if (ret)
+		goto out_inode;
+	if (dn.nid != owner->nid || dn.ofs_in_node != owner->ofs_in_node ||
+			ofs_of_node(dn.node_page) != owner->nofs) {
+		ret = -EUCLEAN;
+		goto out_dnode;
+	}
+
+	gogeta_get_lfp(&dn, &current_blkaddr, &current_fp);
+	if (current_blkaddr != expected || current_fp.value != fp.value) {
+		ret = -EAGAIN;
+		goto out_dnode;
+	}
+
+	dn.fp = fp;
+	f2fs_update_data_blkaddr(&dn, target);
+	set_inode_flag(inode, FI_APPEND_WRITE);
+	if (bidx == 0)
+		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
+	ret = 0;
+out_dnode:
+	f2fs_put_dnode(&dn);
+out_inode:
+	iput(inode);
+	return ret;
+}
+
+static int gogeta_rollback_gc_owners(struct f2fs_sb_info *sbi,
+		struct gogeta_gc_move *move, unsigned int updated)
+{
+	int first_error = 0;
+
+	while (updated > 0) {
+		int ret;
+
+		updated--;
+		ret = gogeta_update_gc_owner(sbi, &move->owners[updated],
+					     move->new_blkaddr,
+					     move->old_blkaddr, move->fp);
+		if (ret && !first_error)
+			first_error = ret;
+	}
+	return first_error;
+}
+
 static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 				int gc_type, unsigned int segno, int off)
 {
@@ -941,23 +1009,42 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 		.need_lock = LOCK_REQ,
 		.in_list = false,
 		.retry = false,
+		.gogeta_skip_old_blkaddr_release = true,
 		.io_type = FS_GC_DATA_IO,
 	};
 	struct dnode_of_data dn;
 	struct f2fs_summary sum;
 	struct node_info ni;
-	struct gogeta_fp fp;
-	struct page *page;
-	block_t old_blkaddr;
-	bool is_dirty;
+	struct gogeta_gc_move move;
+	struct page *page = NULL;
+	block_t old_blkaddr = START_BLOCK(sbi, segno) + off;
+	unsigned int updated = 0;
+	bool prepared = false;
+	bool have_dnode = false;
+	bool is_dirty = false;
 	int err = 0;
 
-	if (gc_type == BG_GC)
+	if (gc_type == BG_GC && sbi->gc_mode != GC_URGENT)
 		return -EAGAIN;
 
 	page = f2fs_get_lock_data_page(inode, bidx, true);
 	if (IS_ERR(page))
 		return PTR_ERR(page);
+	if (!down_write_trylock(&sbi->gogeta_meta.mapping_rwsem)) {
+		atomic64_inc(&sbi->gogeta_meta.gc_shared_retries);
+		atomic64_inc(&sbi->gogeta_meta.gc_mapping_lock_retries);
+		f2fs_put_page(page, 1);
+		return -EAGAIN;
+	}
+	err = gogeta_gc_prepare_move(sbi, old_blkaddr, &move);
+	if (err) {
+		if (err == -EAGAIN) {
+			atomic64_inc(&sbi->gogeta_meta.gc_shared_retries);
+			atomic64_inc(&sbi->gogeta_meta.gc_prepare_retries);
+		}
+		goto out;
+	}
+	prepared = true;
 
 	if (!check_valid_map(sbi, segno, off)) {
 		err = -ENOENT;
@@ -980,27 +1067,19 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	err = f2fs_get_dnode_of_data(&dn, bidx, LOOKUP_NODE);
 	if (err)
 		goto out;
+	have_dnode = true;
 
-	old_blkaddr = dn.data_blkaddr;
-	if (unlikely(old_blkaddr == NULL_ADDR)) {
+	if (unlikely(dn.data_blkaddr == NULL_ADDR)) {
 		ClearPageUptodate(page);
 		err = -ENOENT;
 		goto put_out;
 	}
-	if (old_blkaddr != START_BLOCK(sbi, segno) + off) {
+	if (dn.data_blkaddr != old_blkaddr) {
 		gogeta_dbg_info(sbi,
 			"GogetaFS DBG: gc_move_stale ino=%lu bidx=%u expected=%u actual=%u segno=%u off=%d",
 			inode->i_ino, bidx, START_BLOCK(sbi, segno) + off,
 			old_blkaddr, segno, off);
 		err = -ENOENT;
-		goto put_out;
-	}
-
-	err = gogeta_gc_prepare_move(sbi, old_blkaddr, &fp);
-	if (err) {
-		gogeta_dbg_info(sbi,
-			"GogetaFS DBG: gc_move_prepare_err ino=%lu bidx=%u old=%u segno=%u off=%d err=%d",
-			inode->i_ino, bidx, old_blkaddr, segno, off, err);
 		goto put_out;
 	}
 
@@ -1012,7 +1091,7 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 		goto put_out;
 
 	set_summary(&sum, dn.nid, dn.ofs_in_node, ni.version);
-	dn.fp = fp;
+	dn.fp = move.fp;
 	fio.page = page;
 	fio.old_blkaddr = old_blkaddr;
 	fio.version = ni.version;
@@ -1021,12 +1100,12 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 	gogeta_dbg_info(sbi,
 		"GogetaFS DBG: gc_move_begin ino=%lu bidx=%u old=%u segno=%u off=%d nid=%u ofs_in_node=%u fp=%llx dirty=%d",
 		inode->i_ino, bidx, old_blkaddr, segno, off, dn.nid,
-		dn.ofs_in_node, fp.value, is_dirty);
+		dn.ofs_in_node, move.fp.value, is_dirty);
 	if (gogeta_dbg_track_block(old_blkaddr)) {
 		gogeta_dbg_warn(sbi,
 			"GogetaFS DBG: gc_move_target_begin ino=%lu bidx=%u old=%u segno=%u off=%d nid=%u ofs_in_node=%u fp=%llx dirty=%d",
 			inode->i_ino, bidx, old_blkaddr, segno, off, dn.nid,
-			dn.ofs_in_node, fp.value, is_dirty);
+			dn.ofs_in_node, move.fp.value, is_dirty);
 		gogeta_dbg_stack();
 	}
 
@@ -1044,48 +1123,66 @@ static int move_gogeta_data_page(struct inode *inode, block_t bidx,
 
 	gogeta_dbg_info(sbi,
 		"GogetaFS DBG: gc_move_written ino=%lu bidx=%u old=%u new=%u fp=%llx",
-		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
+		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
+		move.fp.value);
 	if (gogeta_dbg_track_block(old_blkaddr) ||
 			gogeta_dbg_track_block(fio.new_blkaddr))
 		gogeta_dbg_warn(sbi,
 			"GogetaFS DBG: gc_move_target_written ino=%lu bidx=%u old=%u new=%u fp=%llx",
 			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
-			fp.value);
+			move.fp.value);
 
-	err = gogeta_gc_commit_move(sbi, old_blkaddr, fio.new_blkaddr, fp);
-	if (err) {
-		gogeta_dbg_warn(sbi,
-			"GogetaFS DBG: gc_move_commit_err ino=%lu bidx=%u old=%u new=%u fp=%llx err=%d",
-			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
-			fp.value, err);
-		f2fs_do_replace_block(sbi, &sum, fio.new_blkaddr, old_blkaddr,
-								true, true);
-		clear_cold_data(page);
-		if (is_dirty)
-			set_page_dirty(page);
-		goto put_out;
+	move.new_blkaddr = fio.new_blkaddr;
+	f2fs_put_dnode(&dn);
+	have_dnode = false;
+	for (updated = 0; updated < move.owner_count; updated++) {
+		err = gogeta_update_gc_owner(sbi, &move.owners[updated],
+					     old_blkaddr, fio.new_blkaddr,
+					     move.fp);
+		if (err)
+			goto rollback_move;
 	}
+
+	err = gogeta_gc_commit_move(sbi, &move);
+	if (err)
+		goto rollback_move;
+	prepared = false;
 
 	gogeta_dbg_info(sbi,
 		"GogetaFS DBG: gc_move_commit_ok ino=%lu bidx=%u old=%u new=%u fp=%llx",
-		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr, fp.value);
+		inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
+		move.fp.value);
 	if (gogeta_dbg_track_block(old_blkaddr) ||
 			gogeta_dbg_track_block(fio.new_blkaddr))
 		gogeta_dbg_warn(sbi,
 			"GogetaFS DBG: gc_move_target_commit_ok ino=%lu bidx=%u old=%u new=%u fp=%llx",
 			inode->i_ino, bidx, old_blkaddr, fio.new_blkaddr,
-			fp.value);
+			move.fp.value);
 
 	f2fs_update_iostat(sbi, FS_GC_DATA_IO, F2FS_BLKSIZE);
 
-	f2fs_update_data_blkaddr(&dn, fio.new_blkaddr);
-	set_inode_flag(inode, FI_APPEND_WRITE);
-	if (page->index == 0)
-		set_inode_flag(inode, FI_FIRST_BLOCK_WRITTEN);
+	goto out;
+
+rollback_move:
+	if (gogeta_rollback_gc_owners(sbi, &move, updated))
+		f2fs_warn(sbi,
+			  "GogetaFS GC: owner rollback failed old=%u new=%u",
+			  move.old_blkaddr, move.new_blkaddr);
+	atomic64_inc(&sbi->gogeta_meta.gc_shared_rollbacks);
+	if (page) {
+		clear_cold_data(page);
+		if (is_dirty)
+			set_page_dirty(page);
+	}
 put_out:
-	f2fs_put_dnode(&dn);
+	if (have_dnode)
+		f2fs_put_dnode(&dn);
 out:
-	f2fs_put_page(page, 1);
+	if (prepared)
+		gogeta_gc_abort_move(sbi, &move);
+	if (page)
+		f2fs_put_page(page, 1);
+	up_write(&sbi->gogeta_meta.mapping_rwsem);
 	return err;
 }
 
@@ -1196,6 +1293,10 @@ next_step:
 		unsigned int ofs_in_node, nofs;
 		block_t start_bidx;
 		nid_t nid = le32_to_cpu(entry->nid);
+		struct gogeta_owner_key gogeta_owner;
+		struct gogeta_fp gogeta_fp;
+		bool gogeta_owned;
+		int owner_err;
 
 		/*
 		 * stop BG_GC if there is not enough free sections.
@@ -1221,16 +1322,39 @@ next_step:
 			continue;
 		}
 
-		/* Get an inode by ino with checking validity */
-		if (!is_alive(sbi, entry, &dni, start_addr + off, &nofs))
-			continue;
+		/* Resolve Gogeta ownership independently of the stale SSA owner. */
+		gogeta_owned = gogeta_block_owned(sbi, start_addr + off);
+		if (gogeta_owned) {
+			owner_err = gogeta_gc_resolve_owner(sbi, start_addr + off,
+							 &gogeta_fp,
+							 &gogeta_owner);
+			if (owner_err) {
+				if (owner_err == -EAGAIN) {
+					atomic64_inc(&sbi->gogeta_meta.gc_shared_retries);
+					atomic64_inc(&sbi->gogeta_meta.gc_owner_resolve_misses);
+				}
+				continue;
+			}
+			dni.ino = gogeta_owner.ino;
+			dni.nid = gogeta_owner.nid;
+			nofs = gogeta_owner.nofs;
+			ofs_in_node = gogeta_owner.ofs_in_node;
+			if (phase == 2 &&
+					(le32_to_cpu(entry->nid) != gogeta_owner.nid ||
+					 le16_to_cpu(entry->ofs_in_node) !=
+					 gogeta_owner.ofs_in_node))
+				atomic64_inc(&sbi->gogeta_meta.gc_stale_summary_fallbacks);
+		} else {
+			/* Get an inode by ino with checking validity */
+			if (!is_alive(sbi, entry, &dni, start_addr + off, &nofs))
+				continue;
+			ofs_in_node = le16_to_cpu(entry->ofs_in_node);
+		}
 
 		if (phase == 2) {
 			f2fs_ra_node_page(sbi, dni.ino);
 			continue;
 		}
-
-		ofs_in_node = le16_to_cpu(entry->ofs_in_node);
 
 		if (phase == 3) {
 			inode = f2fs_iget(sb, dni.ino);
@@ -1299,8 +1423,7 @@ next_step:
 
 			start_bidx = f2fs_start_bidx_of_node(nofs, inode)
 								+ ofs_in_node;
-			if (S_ISREG(inode->i_mode) &&
-					gogeta_block_owned(sbi, start_addr + off)) {
+			if (S_ISREG(inode->i_mode) && gogeta_owned) {
 				if (f2fs_post_read_required(inode))
 					err = -EAGAIN;
 				else
@@ -1314,7 +1437,7 @@ next_step:
 				err = move_data_page(inode, start_bidx, gc_type,
 								segno, off);
 
-			if (!err && (gc_type == FG_GC ||
+			if (!err && (gc_type == FG_GC || gogeta_owned ||
 					f2fs_post_read_required(inode)))
 				submitted++;
 
